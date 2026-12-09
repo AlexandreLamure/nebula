@@ -72,14 +72,14 @@ void RenderPass::beginSwapchain(bool clearColor) {
     const glm::uvec2 extent = {c.swapchainExtent.width, c.swapchainExtent.height};
 
     const VkImageLayout oldLayout = c.swapchainLayout;
-        // First use each frame: layout is UNDEFINED (discard). A later swapchain pass LOADs.
+    // First use each frame: layout is UNDEFINED (discard). A later swapchain pass LOADs.
     const bool firstUse = (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED);
     imageBarrier(
         cmd,
         c.swapchainImages[c.imageIndex],
         oldLayout,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        firstUse ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
         firstUse ? VkAccessFlags2(0) : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
