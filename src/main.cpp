@@ -98,7 +98,9 @@ void processInputs(GLFWwindow* window, Camera& camera) {
         int width = 0;
         int height = 0;
         glfwGetWindowSize(window, &width, &height);
-        camera.setRatio(float(width) / float(height));
+        if(width > 0 && height > 0) {
+            camera.setRatio(float(width) / float(height));
+        }
     }
 
     mousePos = newMousePos;
@@ -414,7 +416,12 @@ int main() {
             processInputs(window, scene->camera());
         }
 
-        beginFrame();
+        const bool validFrame = beginFrame();
+        if(!validFrame) {
+            // Nothing to render into, wait and skip the frame entirely.
+            glfwWaitEvents();
+            continue;
+        }
         {
             PROFILE_GPU("Frame");
 

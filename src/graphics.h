@@ -24,7 +24,7 @@ enum class AccessType {
 void initGraphics(GLFWwindow* window);
 void destroyGraphics();
 
-void beginFrame();
+bool beginFrame();
 void endFrame();
 
 const Texture& brdfLut();

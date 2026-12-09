@@ -1147,14 +1147,15 @@ void vkInit(GLFWwindow* window) {
     gCtx.frameIndex = 0;
 }
 
-void beginFrame() {
+bool beginFrame() {
     ALWAYS_ASSERT(!gCtx.frameActive, "beginFrame called twice without endFrame");
 
     int width = 0;
     int height = 0;
     glfwGetFramebufferSize(gCtx.window, &width, &height);
     if(width == 0 || height == 0) {
-        return;
+        // Minimized: no swapchain image to render into.
+        return false;
     }
 
     if(u32(width) != gCtx.swapchainExtent.width || u32(height) != gCtx.swapchainExtent.height) {
@@ -1165,8 +1166,6 @@ void beginFrame() {
     vkCheck(vkWaitForFences(gCtx.device, 1, &frame.submitted, VK_TRUE, UINT64_MAX));
     flushFrameDeletions(gCtx.frameIndex);
     resetTimestampQueries();
-    vkCheck(vkResetFences(gCtx.device, 1, &frame.submitted));
-    vkCheck(vkResetCommandPool(gCtx.device, frame.commandPool, 0));
 
     VkResult acquired = vkAcquireNextImageKHR(
         gCtx.device,
@@ -1186,8 +1185,17 @@ void beginFrame() {
             VK_NULL_HANDLE,
             &gCtx.imageIndex
         );
+        if(acquired == VK_ERROR_OUT_OF_DATE_KHR) {
+            // recreateSwapchain does nothing if the window became 0x0 in the meantime:
+            // then skip this frame instead of acquiring from the stale swapchain again.
+            return false;
+        }
     }
     ALWAYS_ASSERT(acquired == VK_SUCCESS || acquired == VK_SUBOPTIMAL_KHR, "vkAcquireNextImageKHR failed");
+
+    // Reset once we know this frame will be submitted.
+    vkCheck(vkResetFences(gCtx.device, 1, &frame.submitted));
+    vkCheck(vkResetCommandPool(gCtx.device, frame.commandPool, 0));
 
     const VkCommandBufferBeginInfo beginCi{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -1199,6 +1207,7 @@ void beginFrame() {
     gCtx.renderingActive = false;
     gCtx.renderingToSwapchain = false;
     gCtx.swapchainLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
 }
 
 void endFrame() {
