@@ -1,7 +1,6 @@
 import utils;
 
-[[vk::binding(4, 1)]]
-RWTexture2D<float2> outImage;
+[[vk::binding(4, 1)]] [[vk::image_format("rg16")]] RWTexture2D<float2> outImage;
 
 // Monte-Carlo estimate of the split-sum scale (A) and bias (B) terms for a given NdotV and roughness.
 float2 integrateBRDF(float NdotV, float roughness) {

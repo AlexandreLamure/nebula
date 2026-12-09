@@ -1,7 +1,7 @@
 import utils;
 
 [[vk::binding(0, 1)]] Sampler2D inEquirec;
-[[vk::binding(4, 1)]] RWTexture2DArray<float4> outCube;
+[[vk::binding(4, 1)]] [[vk::image_format("rgba16f")]] RWTexture2DArray<float4> outCube;
 
 // Direction of a cubemap texel: faces 0–5 are ±X, ±Z, ±Y with UV remapped into clip space.
 float3 cubeDir(float2 texCoord, uint side) {
