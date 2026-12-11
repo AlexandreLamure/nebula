@@ -60,10 +60,10 @@ public float3 linearToSRGB(float3 v) {
     return float3(linearToSRGB(v.r), linearToSRGB(v.g), linearToSRGB(v.b));
 }
 
-// Maps two-channel [0,1] XY to tangent-space [-1,1] and reconstructs Z as 1 - length(xy).
+// Maps two-channel [0,1] XY to tangent-space [-1,1] and reconstructs Z on the unit hemisphere.
 public float3 unpackNormalMap(float2 normal) {
     normal = normal * 2.0 - float2(1.0, 1.0);
-    return float3(normal, 1.0 - sqrt(dot(normal, normal)));
+    return float3(normal, sqrt(saturate(1.0 - dot(normal, normal))));
 }
 
 // Maps a unit direction to lat-long UV (atan2/asin scaled by 1/2π and 1/π).

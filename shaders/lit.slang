@@ -23,9 +23,9 @@ struct FSInput {
 [shader("fragment")]
 float4 fragmentMain(FSInput input) : SV_Target {
     const float3 normalMap = unpackNormalMap(inNormalTexture.Sample(input.uv).xy);
-    const float3 normal = normalMap.x * input.tangent +
-                          normalMap.y * input.bitangent +
-                          normalMap.z * input.normal;
+    const float3 normal = normalize(normalMap.x * input.tangent +
+                                    normalMap.y * input.bitangent +
+                                    normalMap.z * input.normal);
 
     const float4 albedoTex = inTexture.Sample(input.uv);
     const float3 baseColor = input.color.rgb * albedoTex.rgb * pc.baseColorFactor;
