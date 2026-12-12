@@ -38,7 +38,7 @@ float4 fragmentMain(FSInput input) : SV_Target {
 #endif
 
     const float4 metalRoughTex = inMetalRough.Sample(input.uv);
-    const float roughness = metalRoughTex.g * pc.metalRoughFactor.y;
+    const float roughness = max(metalRoughTex.g * pc.metalRoughFactor.y, 0.045); // clamp to avoid division by 0 and specular aliasing (cf Filament)
     const float metallic = metalRoughTex.b * pc.metalRoughFactor.x;
 
     const float3 toView = (frame.camera.position - input.position);
