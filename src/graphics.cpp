@@ -33,7 +33,7 @@ void initGraphics(GLFWwindow* window) {
     {
         // Split-sum IBL: a 256² RG LUT of the BRDF scale/bias terms. Written once
         // with a compute shader via immediateSubmit before the first frame.
-        brdfLutTexture = Texture(glm::uvec2(256), ImageFormat::RG16_UNORM, WrapMode::Clamp);
+        brdfLutTexture = Texture(glm::uvec2(256), ImageFormat::RG16_UNORM, WrapMode::Clamp, true);
 
         std::shared_ptr<Program> brdfProgram = Program::fromFile("brdf.slang");
         DEBUG_ASSERT(brdfProgram && brdfProgram->isCompute());

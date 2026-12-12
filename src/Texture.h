@@ -47,7 +47,7 @@ class Texture {
 
         Texture(const TextureData& data);
 
-        Texture(const glm::uvec2 &size, ImageFormat format, WrapMode wrap);
+        Texture(const glm::uvec2 &size, ImageFormat format, WrapMode wrap, bool storage = false);
 
         static Texture emptyCubemap(u32 size, ImageFormat format, u32 mipmaps = 1);
         static Texture cubemapFromEquirec(const Texture& equirec);

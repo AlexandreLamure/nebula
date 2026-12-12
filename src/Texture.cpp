@@ -389,7 +389,7 @@ Texture::Texture(const TextureData& data) :
     finishSampledTexture(data.data.get(), byteSize);
 }
 
-Texture::Texture(const glm::uvec2 &size, ImageFormat format, WrapMode wrap) :
+Texture::Texture(const glm::uvec2 &size, ImageFormat format, WrapMode wrap, bool storage) :
     _wrap(wrap) {
 
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -397,7 +397,9 @@ Texture::Texture(const glm::uvec2 &size, ImageFormat format, WrapMode wrap) :
         usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     } else {
         usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        // Compute (BRDF LUT) writes empty color images as storage.
+    }
+    if(storage) {
+        // storage: also allow compute shaders to write the image (RWTexture2D). Not supported by every format (e.g. sRGB).
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
 
