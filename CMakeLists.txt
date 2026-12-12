@@ -39,7 +39,9 @@ endif()
 add_subdirectory(external/glfw)
 
 # glm for math types
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5) # Quick fix: avoid cmake error on old versions. I should update glm instead.
 add_subdirectory(external/glm)
+unset(CMAKE_POLICY_VERSION_MINIMUM)
 
 
 include_directories(external/glfw/include)
