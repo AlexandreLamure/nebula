@@ -11,6 +11,11 @@ public struct CameraData {
     public float padding;
 };
 
+// Light clusters, same layout as in shaderStructs.h
+public static const uint clusterCountX = 16;
+public static const uint clusterCountY = 9;
+public static const uint clusterCountZ = 24;
+
 public struct FrameData {
     public CameraData camera;
 
@@ -19,6 +24,11 @@ public struct FrameData {
 
     public float3 sunColor;
     public float iblIntensity;
+
+    public float clusterDepthScale;
+    public float clusterDepthBias;
+    public float padding0;
+    public float padding1;
 };
 
 public struct PointLight {

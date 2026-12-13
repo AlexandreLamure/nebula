@@ -6,6 +6,8 @@ import lighting;
 [[vk::binding(1, 0)]] StructuredBuffer<PointLight> pointLights;
 [[vk::binding(2, 0)]] SamplerCube inEnvmap;
 [[vk::binding(3, 0)]] Sampler2D brdfLut;
+[[vk::binding(4, 0)]] StructuredBuffer<uint2> clusters;     // Per cluster: offset and count in clusterLights
+[[vk::binding(5, 0)]] StructuredBuffer<uint> clusterLights; // Light indices of all clusters, packed
 [[vk::binding(0, 1)]] Sampler2D inTexture;
 [[vk::binding(1, 1)]] Sampler2D inNormalTexture;
 [[vk::binding(2, 1)]] Sampler2D inMetalRough;
@@ -49,8 +51,15 @@ float4 fragmentMain(FSInput input) : SV_Target {
     {
         acc += frame.sunColor * evalBrdf(normal, viewDir, frame.sunDir, baseColor, metallic, roughness);
 
-        for(uint i = 0; i != frame.pointLightCount; ++i) {
-            PointLight light = pointLights[i];
+        // Find this pixel's light cluster: screen tile from NDC, depth slice from view depth (clip.w)
+        const float4 clip = mul(frame.camera.viewProj, float4(input.position, 1.0));
+        const float2 ndc = clip.xy / clip.w;
+        const uint2 tile = uint2(clamp((ndc * 0.5 + 0.5) * float2(clusterCountX, clusterCountY), 0.0, float2(clusterCountX - 1, clusterCountY - 1)));
+        const uint slice = uint(clamp(log(clip.w) * frame.clusterDepthScale + frame.clusterDepthBias, 0.0, float(clusterCountZ - 1)));
+        const uint2 range = clusters[tile.x + clusterCountX * (tile.y + clusterCountY * slice)];
+
+        for(uint k = 0; k != range.y; ++k) {
+            PointLight light = pointLights[clusterLights[range.x + k]];
             const float3 toLight = (light.position - input.position);
             const float dist = length(toLight);
             const float3 lightVec = toLight / dist;

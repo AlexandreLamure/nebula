@@ -25,6 +25,13 @@ struct CameraData {
     float padding;
 };
 
+// Light clusters: 16x9 screen tiles (in NDC) times exponential depth slices.
+// Cluster index = x + clusterCountX * (y + clusterCountY * z), x and y from NDC -1 to 1.
+static constexpr u32 clusterCountX = 16;
+static constexpr u32 clusterCountY = 9;
+static constexpr u32 clusterCountZ = 24;
+static constexpr u32 clusterCount = clusterCountX * clusterCountY * clusterCountZ;
+
 struct FrameData {
     CameraData camera;
 
@@ -33,6 +40,12 @@ struct FrameData {
 
     glm::vec3 sunColor;
     float iblIntensity;
+
+    // Depth slice of a pixel: log(viewDepth) * clusterDepthScale + clusterDepthBias
+    float clusterDepthScale;
+    float clusterDepthBias;
+    float padding0;
+    float padding1;
 };
 
 struct PointLight {

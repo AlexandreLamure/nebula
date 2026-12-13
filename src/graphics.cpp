@@ -15,7 +15,7 @@
 namespace nebula {
 
 // Descriptor sets:
-//   Set 0 (frame, persistent): frame UBO, lights SSBO, env cubemap, BRDF LUT
+//   Set 0 (frame, persistent): frame UBO, lights SSBO, env cubemap, BRDF LUT, light clusters
 //   Set 1 (pass, per-draw with push descriptors): texture slots 0-3 + storage image
 
 Texture brdfLutTexture;

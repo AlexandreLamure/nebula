@@ -367,6 +367,8 @@ static void createPipelineLayout() {
         {frameLightsBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr},
         {frameEnvBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_ALL, nullptr},
         {frameBrdfBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_ALL, nullptr},
+        {frameClustersBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr},
+        {frameClusterLightsBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr},
     };
     const VkDescriptorSetLayoutCreateInfo frameSetCi{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -536,7 +538,7 @@ static void createFallbackSampledTexture() {
 static void createDescriptorPools() {
     const VkDescriptorPoolSize framePoolSizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, framesInFlight + 1},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, framesInFlight + 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (framesInFlight + 1) * 3},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (framesInFlight + 1) * 2},
     };
     const VkDescriptorPoolCreateInfo framePoolCi{
@@ -624,6 +626,7 @@ void bindFrame(const FrameResources& frame) {
 
     ALWAYS_ASSERT(frame.ubo, "frame UBO is missing");
     ALWAYS_ASSERT(frame.lights, "frame lights are missing");
+    ALWAYS_ASSERT(frame.clusters && frame.clusterLights, "frame light clusters are missing");
 
     const VkDescriptorBufferInfo uboInfo{
         .buffer = frame.ubo,
@@ -634,6 +637,17 @@ void bindFrame(const FrameResources& frame) {
         .buffer = frame.lights,
         .offset = 0,
         .range = frame.lightsSize,
+    };
+
+    const VkDescriptorBufferInfo clustersInfo{
+        .buffer = frame.clusters,
+        .offset = 0,
+        .range = frame.clustersSize,
+    };
+    const VkDescriptorBufferInfo clusterLightsInfo{
+        .buffer = frame.clusterLights,
+        .offset = 0,
+        .range = frame.clusterLightsSize,
     };
 
     const VkDescriptorImageInfo envInfo = sampledImageInfo(frame.env, 4);
@@ -671,6 +685,22 @@ void bindFrame(const FrameResources& frame) {
             .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .pImageInfo = &brdfInfo,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set,
+            .dstBinding = frameClustersBinding,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &clustersInfo,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set,
+            .dstBinding = frameClusterLightsBinding,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &clusterLightsInfo,
         },
     };
     vkUpdateDescriptorSets(gCtx.device, u32(std::size(writes)), writes, 0, nullptr);
