@@ -21,16 +21,6 @@
 
 namespace nebula {
 
-static ImGuiMouseButton buttonToImgui(int button) {
-    switch(button) {
-        case GLFW_MOUSE_BUTTON_LEFT: return ImGuiMouseButton_Left;
-        case GLFW_MOUSE_BUTTON_RIGHT: return ImGuiMouseButton_Right;
-        case GLFW_MOUSE_BUTTON_MIDDLE: return ImGuiMouseButton_Middle;
-        default:
-            return ImGuiMouseButton_COUNT;
-    }
-}
-
 // https://github.com/ocornut/imgui/blob/master/backends/imguiImplGlfw.cpp#L137
 static ImGuiKey keyToImgui(int key) {
     switch(key) {
@@ -182,6 +172,10 @@ static void charCallback(GLFWwindow*, unsigned characted) {
 
 
 static void keyCallback(GLFWwindow*, int key, int, int action, int mods) {
+    // ImGui generates its own key repeats while a key is down: GLFW_REPEAT must not be reported as a release.
+    if(action != GLFW_PRESS && action != GLFW_RELEASE) {
+        return;
+    }
     auto& io = ImGui::GetIO();
     io.AddKeyEvent(ImGuiKey_ModCtrl, (mods & GLFW_MOD_CONTROL) != 0);
     io.AddKeyEvent(ImGuiKey_ModShift, (mods & GLFW_MOD_SHIFT) != 0);
@@ -196,7 +190,10 @@ static void mousePosCallback(GLFWwindow*, double xpos, double ypos) {
 }
 
 static void mouseButtonCallback(GLFWwindow*, int button, int action, int) {
-    ImGui::GetIO().AddMouseButtonEvent(buttonToImgui(button), action == GLFW_PRESS);
+    // GLFW buttons 0-4 match ImGui's (left, right, middle, extras); ImGui has no slot for the others.
+    if(button >= 0 && button < ImGuiMouseButton_COUNT) {
+        ImGui::GetIO().AddMouseButtonEvent(button, action == GLFW_PRESS);
+    }
 }
 
 ImGuiRenderer::ImGuiRenderer(GLFWwindow* window) : _window(window) {
