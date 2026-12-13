@@ -1,15 +1,17 @@
 # Plots sequential vs pool culling time against object count.
-# Usage: python3 bench/plot_breakeven.py  (reads and writes bench/results/)
+# Usage: python3 bench/plot_breakeven.py <results dir>, e.g. bench/results/linux-i7-5600u
+# (reads the CSVs there and writes the chart next to them)
 
 import csv
 import os
+import sys
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter
 
-RESULTS = os.path.join(os.path.dirname(__file__), "results")
+RESULTS = sys.argv[1] if len(sys.argv) > 1 else None
 
 SURFACE = "#fcfcfb"
 TEXT = "#0b0b0b"
@@ -75,6 +77,8 @@ def panel(ax, rows, title):
 
 
 def main():
+    if RESULTS is None:
+        sys.exit("Usage: plot_breakeven.py <results dir>")
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.4), sharey=True, facecolor=SURFACE)
     panel(axes[0], load("breakeven_gap0.csv"), "Back to back (warm workers)")
     panel(axes[1], load("breakeven_gap1000.csv"), "1 ms sleep before each call (frame-like)")
