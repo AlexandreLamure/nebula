@@ -10,6 +10,11 @@
 #include <type_traits>
 #include <vector>
 
+// Item count below which parallelFor runs a plain loop (benchmarks override it)
+#ifndef NEBULA_POOL_MIN_PARALLEL
+#define NEBULA_POOL_MIN_PARALLEL 64
+#endif
+
 namespace nebula {
 
 // Persistent threads that split a loop across all cores
@@ -28,7 +33,7 @@ class ThreadPool : NonMovable {
                 return;
             }
             // If the work is small, run it sequentially to avoid the overhead of threading
-            constexpr u32 minParallel = 64;
+            constexpr u32 minParallel = NEBULA_POOL_MIN_PARALLEL;
             if(count < minParallel || _workers.empty()) {
                 for(u32 i = 0; i != count; ++i) {
                     fn(i);

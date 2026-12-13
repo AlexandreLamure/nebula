@@ -79,6 +79,16 @@ add_executable(nebula ${SOURCE_FILES} ${EXTERNAL_FILES} ${SHADER_FILES})
 target_link_libraries(nebula glfw Threads::Threads)
 target_compile_options(nebula PUBLIC ${COMPILE_OPTIONS})
 
+# ThreadPool micro-benchmark, off by default
+option(NEBULA_BUILD_BENCH "Build the ThreadPool benchmark" OFF)
+if(NEBULA_BUILD_BENCH)
+    add_executable(bench_threadpool bench/bench_threadpool.cpp src/ThreadPool.cpp src/Camera.cpp src/utils.cpp)
+    target_link_libraries(bench_threadpool Threads::Threads)
+    target_compile_options(bench_threadpool PRIVATE ${COMPILE_OPTIONS})
+    # Always use the pool, so the sweep can find the real break-even point
+    target_compile_definitions(bench_threadpool PRIVATE NEBULA_POOL_MIN_PARALLEL=1)
+endif()
+
 # Bake absolute paths so they do not depend on cwd or build-dir layout.
 file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/data" NEBULA_DATA_DIR)
 file(TO_CMAKE_PATH "${CMAKE_CURRENT_BINARY_DIR}" NEBULA_SHADER_DIR)
