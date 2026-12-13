@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace nebula {
@@ -35,14 +36,18 @@ class ThreadPool : NonMovable {
                 return;
             }
 
+            // F is a reference type when fn is a named lambda: strip it
+            using Fn = std::remove_reference_t<F>;
+
             // Thunk + void* erase fn's type: non-template run() can call it, no allocation
             auto thunk = [](void* ctx, u32 begin, u32 end) {
-                F& f = *static_cast<F*>(ctx); // Cast the void* back to the real lambda type
+                Fn& f = *static_cast<Fn*>(ctx); // Cast the void* back to the real lambda type
                 for(u32 i = begin; i != end; ++i) {
                     f(i);
                 }
             };
-            run(count, thunk, &fn); // Safe: run() blocks, so fn outlives the job
+            // Safe: run() blocks, so fn outlives the job; constness is restored in thunk
+            run(count, thunk, const_cast<void*>(static_cast<const void*>(&fn)));
         }
 
     private:
