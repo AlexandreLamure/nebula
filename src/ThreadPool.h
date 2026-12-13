@@ -26,6 +26,8 @@ class ThreadPool : NonMovable {
 
         ~ThreadPool();
 
+        u32 workerCount() const { return u32(_workers.size()); } // Not counting the caller
+
         // Calls fn(i) for every i in [0, count), then returns
         template<typename F>
         void parallelFor(u32 count, F&& fn) {

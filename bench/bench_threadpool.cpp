@@ -1,5 +1,6 @@
 // Times parallelFor against a plain loop on nebula's frustum culling loop.
 // Prints one CSV row per (workload, mode, count) on stdout.
+// Set NEBULA_POOL_WORKERS to change the pool's worker count (default: hw threads - 1).
 
 #include <Camera.h>
 #include <ThreadPool.h>
@@ -119,8 +120,8 @@ Stats measure(const Options& opt, F&& call) {
 }
 
 void printRow(const Options& opt, const char* mode, u32 count, const Stats& s) {
-    std::printf("%s,%s,%u,%u,%u,%u,%.0f,%.0f,%.0f,%.0f\n",
-        opt.workload.c_str(), mode, count, opt.gapUs, std::thread::hardware_concurrency(),
+    std::printf("%s,%s,%u,%u,%u,%u,%u,%.0f,%.0f,%.0f,%.0f\n",
+        opt.workload.c_str(), mode, count, opt.gapUs, std::thread::hardware_concurrency(), ThreadPool::instance().workerCount(),
         s.samples, s.median, s.p10, s.p90, s.min);
     std::fflush(stdout);
 }
@@ -169,7 +170,7 @@ int main(int argc, char** argv) {
 
     std::mt19937 rng(42);
 
-    std::printf("workload,mode,count,gap_us,hw_threads,samples,median_ns,p10_ns,p90_ns,min_ns\n");
+    std::printf("workload,mode,count,gap_us,hw_threads,workers,samples,median_ns,p10_ns,p90_ns,min_ns\n");
     for(const u32 count : opt.counts) {
         const std::vector<BenchObject> objects = makeObjects(count, rng);
         std::vector<Sphere> boundsWs(count);
