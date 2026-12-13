@@ -3,17 +3,13 @@
 
 #include <utils.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <type_traits>
 #include <vector>
-
-// Item count below which parallelFor runs a plain loop (benchmarks override it)
-#ifndef NEBULA_POOL_MIN_PARALLEL
-#define NEBULA_POOL_MIN_PARALLEL 64
-#endif
 
 namespace nebula {
 
@@ -28,15 +24,19 @@ class ThreadPool : NonMovable {
 
         u32 workerCount() const { return u32(_workers.size()); } // Not counting the caller
 
-        // Calls fn(i) for every i in [0, count), then returns
+        // Calls fn(i) for every i in [0, count), then returns.
+        // minGrain: fewest items worth handing to another thread (raise it for cheap items)
         template<typename F>
-        void parallelFor(u32 count, F&& fn) {
+        void parallelFor(u32 count, F&& fn, u32 minGrain = 64) {
             if(count == 0) {
                 return;
             }
-            // If the work is small, run it sequentially to avoid the overhead of threading
-            constexpr u32 minParallel = NEBULA_POOL_MIN_PARALLEL;
-            if(count < minParallel || _workers.empty()) {
+            // About 4 chunks per thread for balance, at least minGrain items each
+            const u32 threads = workerCount() + 1;
+            const u32 grain = std::max(std::max(minGrain, 1u), (count + threads * 4 - 1) / (threads * 4));
+
+            // A single chunk: waking a worker can only slow it down
+            if(count <= grain || _workers.empty()) {
                 for(u32 i = 0; i != count; ++i) {
                     fn(i);
                 }
@@ -54,38 +54,45 @@ class ThreadPool : NonMovable {
                 }
             };
             // Safe: run() blocks, so fn outlives the job; constness is restored in thunk
-            run(count, thunk, const_cast<void*>(static_cast<const void*>(&fn)));
+            run(count, grain, thunk, const_cast<void*>(static_cast<const void*>(&fn)));
         }
 
     private:
+        // Everything a thread needs to work on one job
+        struct Job {
+            void (*fn)(void*, u32, u32) = nullptr; // The thunk
+            void* ctx = nullptr;                   // The user's lambda, as void*
+            u32 count = 0;                         // Number of indices to process
+            u32 grain = 1;                         // Chunk size a thread takes at once
+            u32 id = 0;                            // +1 per job, so stale threads can tell
+        };
+
         ThreadPool();
 
-        void workerLoop(); // Each worker's body: sleep, work, wait, repeat
-        void drain();      // Grab and process chunks until none are left
-        void run(u32 count, void (*fn)(void*, u32, u32), void* ctx); // Start job, help, wait for all
+        void workerLoop();          // Each worker's body: sleep, work, repeat
+        void drain(const Job& job); // Grab and process chunks until none are left
+        void run(u32 count, u32 grain, void (*fn)(void*, u32, u32), void* ctx); // Start job, help, wait for items
 
-        std::mutex _mutex;               // Protects the flags and job fields below
+        std::mutex _mutex;               // Protects _job and _stop
         std::condition_variable _workCv; // Rung when a job starts or the pool stops
-        std::condition_variable _doneCv; // Rung when the last thread finishes the job
+        Job _job;                        // Current job, copied by each thread that joins
+        bool _stop = false;              // Set by the destructor to make workers exit
 
-        // Current job description, written by run() under the lock
-        void (*_fn)(void*, u32, u32) = nullptr; // The thunk
-        void* _ctx = nullptr;                   // The user's lambda, as void*
-        u32 _count = 0;                         // Number of indices to process
-        u32 _grain = 64;                        // Chunk size a thread takes at once
-        std::atomic<u32> _next{0};              // Next unclaimed index, like a ticket dispenser
-        std::atomic<u32> _remaining{0};         // Threads not finished yet; last one ends job
-        bool _jobActive = false;                // True while a job is running
-        u64 _generation = 0;                    // Job counter, +1 each time a job ends
-        bool _stop = false;                     // Set by the destructor to make workers exit
+        u32 _spinUs = 0;                   // Time a worker polls for a new job before sleeping
+        std::atomic<u32> _latestJob{0};    // Copy of _job.id that spinning workers can read without the lock
+
+        // Next unclaimed index (low 32 bits) tagged with the job id (high 32 bits),
+        // so a thread still holding an old job cannot claim items of the new one
+        std::atomic<u64> _next{0};
+        std::atomic<u32> _done{0}; // Items finished; the job ends when it reaches count
 
         std::vector<std::thread> _workers; // Worker threads; the caller is the extra one
 };
 
 // Shortcut that uses the global pool
 template<typename F>
-void parallelFor(u32 count, F&& fn) {
-    ThreadPool::instance().parallelFor(count, std::forward<F>(fn));
+void parallelFor(u32 count, F&& fn, u32 minGrain = 64) {
+    ThreadPool::instance().parallelFor(count, std::forward<F>(fn), minGrain);
 }
 
 }

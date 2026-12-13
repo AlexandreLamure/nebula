@@ -1,9 +1,21 @@
 #include "ThreadPool.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 namespace nebula {
+
+// Tells the CPU we are busy-waiting, so the other hyperthread runs faster
+static void cpuRelax() {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
+}
 
 ThreadPool& ThreadPool::instance() {
     static ThreadPool pool; // Built on first use, destroyed at program exit
@@ -13,10 +25,13 @@ ThreadPool& ThreadPool::instance() {
 ThreadPool::ThreadPool() {
     const u32 hw = std::max(1u, std::thread::hardware_concurrency());
     u32 workerCount = hw - 1; // -1 because the calling thread also works
-#ifdef NEBULA_POOL_WORKERS_FROM_ENV
-    // Benchmarks only: NEBULA_POOL_WORKERS overrides the worker count
+#ifdef NEBULA_POOL_TUNING_FROM_ENV
+    // Benchmarks only: environment variables override the worker count and spin time
     if(const char* env = std::getenv("NEBULA_POOL_WORKERS")) {
         workerCount = u32(std::strtoul(env, nullptr, 10));
+    }
+    if(const char* env = std::getenv("NEBULA_POOL_SPIN_US")) {
+        _spinUs = u32(std::strtoul(env, nullptr, 10));
     }
 #endif
     _workers.reserve(workerCount);
@@ -30,91 +45,90 @@ ThreadPool::~ThreadPool() {
         std::lock_guard lock(_mutex);
         _stop = true;
     }
-    // Workers may sleep on either condition variable: wake both
     _workCv.notify_all();
-    _doneCv.notify_all();
     for(std::thread& worker : _workers) {
         worker.join(); // Wait for each workerLoop() to return
     }
 }
 
-void ThreadPool::drain() {
+void ThreadPool::drain(const Job& job) {
+    const u64 tag = u64(job.id) << 32;
+    u64 next = _next.load(std::memory_order_relaxed);
     for(;;) {
-        // Atomically claim the next chunk; no two threads get the same
-        const u32 begin = _next.fetch_add(_grain, std::memory_order_relaxed);
-        if(begin >= _count) {
-            return; // No chunks left
+        // Stop if a newer job replaced ours, or if no chunks are left
+        const u32 begin = u32(next);
+        if((next & ~u64(0xFFFFFFFF)) != tag || begin >= job.count) {
+            return;
         }
-        const u32 end = std::min(begin + _grain, _count);
-        _fn(_ctx, begin, end);
+        // Claim [begin, end) only if nobody moved _next meanwhile; on failure, next is reloaded
+        const u32 end = std::min(job.count - begin, job.grain) + begin;
+        if(!_next.compare_exchange_weak(next, tag | end, std::memory_order_relaxed)) {
+            continue;
+        }
+
+        job.fn(job.ctx, begin, end);
+
+        // acq_rel makes our results visible to the caller; the last chunk wakes it
+        if(_done.fetch_add(end - begin, std::memory_order_acq_rel) + (end - begin) == job.count) {
+            _done.notify_one();
+        }
+        next = _next.load(std::memory_order_relaxed);
     }
 }
 
 void ThreadPool::workerLoop() {
+    u32 lastJob = 0;
     for(;;) {
-        u64 generation;
+        // Optional: poll for a while first, trading CPU time for a faster start
+        if(_spinUs) {
+            const auto spinEnd = std::chrono::steady_clock::now() + std::chrono::microseconds(_spinUs);
+            while(_latestJob.load(std::memory_order_relaxed) == lastJob && std::chrono::steady_clock::now() < spinEnd) {
+                cpuRelax();
+            }
+        }
+
+        Job job;
         {
             std::unique_lock lock(_mutex);
-            // Sleep without using CPU until a job or shutdown
-            _workCv.wait(lock, [this] { return _stop || _jobActive; });
+            // Sleep without using CPU until a new job or shutdown
+            _workCv.wait(lock, [&] { return _stop || _job.id != lastJob; });
             if(_stop) {
                 return; // Returning ends the thread cleanly
             }
-            generation = _generation; // Remember which job we joined
+            job = _job; // Our own copy: run() may publish the next job while we work
         }
+        lastJob = job.id;
 
-        drain();
-
-        // Check in; acq_rel makes our results visible to the last thread
-        if(_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            // Last to finish: mark the job done, wake the waiters
-            std::lock_guard lock(_mutex);
-            _jobActive = false;
-            ++_generation;
-            _doneCv.notify_all();
-        } else {
-            // Wait for our job's end
-            std::unique_lock lock(_mutex);
-            _doneCv.wait(lock, [this, generation] { return _generation != generation || _stop; });
-            if(_stop) {
-                return;
-            }
-        }
+        // No waiting after this: if the job is already over, drain() just returns
+        drain(job);
     }
 }
 
-void ThreadPool::run(u32 count, void (*fn)(void*, u32, u32), void* ctx) {
-    const u32 threads = u32(_workers.size()) + 1; // Workers plus the calling thread
-    // About 4 chunks per thread for balance, at least 32 items
-    const u32 grain = std::max(32u, (count + threads * 4 - 1) / (threads * 4));
-
+void ThreadPool::run(u32 count, u32 grain, void (*fn)(void*, u32, u32), void* ctx) {
+    Job job;
     {
-        // Publish the job under the lock so workers see it whole
+        // Publish the job under the lock so workers copy it whole
         std::lock_guard lock(_mutex);
-        _fn = fn;
-        _ctx = ctx;
-        _count = count;
-        _grain = grain;
-        _next.store(0, std::memory_order_relaxed);
-        _remaining.store(threads, std::memory_order_relaxed);
-        _jobActive = true;
-    }
-    _workCv.notify_all(); // Wake the sleeping workers
-
-    drain(); // The caller helps instead of sitting idle
-
-    // Same check-in as the workers
-    if(_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        std::lock_guard lock(_mutex);
-        _jobActive = false;
-        ++_generation;
-        _doneCv.notify_all();
-        return;
+        job = Job{ fn, ctx, count, grain, _job.id + 1 };
+        _job = job;
+        _done.store(0, std::memory_order_relaxed);
+        _next.store(u64(job.id) << 32, std::memory_order_relaxed);
+        _latestJob.store(job.id, std::memory_order_relaxed);
     }
 
-    // Wait until the last thread marks the job done
-    std::unique_lock lock(_mutex);
-    _doneCv.wait(lock, [this] { return !_jobActive; });
+    // Wake one worker per extra chunk, not all of them
+    const u32 chunks = (count + grain - 1) / grain;
+    const u32 wake = std::min(chunks - 1, workerCount());
+    for(u32 i = 0; i != wake; ++i) {
+        _workCv.notify_one();
+    }
+
+    drain(job); // The caller helps instead of sitting idle
+
+    // Wait for the items, not the threads: a worker that wakes too late finds nothing to do
+    for(u32 done = _done.load(std::memory_order_acquire); done != count; done = _done.load(std::memory_order_acquire)) {
+        _done.wait(done, std::memory_order_acquire);
+    }
 }
 
 }
