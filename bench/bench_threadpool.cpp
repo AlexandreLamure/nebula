@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -46,12 +47,13 @@ struct BenchObject {
 };
 
 struct Options {
-    std::string workload = "cull"; // "cull" or "empty"
+    std::string workload = "cull"; // "cull", "lights" (cluster light assignment) or "empty"
     std::vector<u32> counts = { 16, 32, 64, 128, 187, 256, 512, 1024, 1532, 2048, 4096, 8192, 16384, 65536, 262144, 1048576 };
     u32 gapUs = 1000;    // Sleep before each timed call, like the rest of a frame
     u32 minSamples = 50;
     u32 maxSamples = 2000;
     u32 budgetMs = 1500; // Stop sampling after this, once minSamples is reached
+    u32 lights = 128;    // Point lights tested by each cluster in the "lights" workload
 };
 
 struct Stats {
@@ -90,6 +92,70 @@ std::vector<BenchObject> makeObjects(u32 count, std::mt19937& rng) {
         objects[i] = BenchObject{ tr, meshes[i], material };
     }
     return objects;
+}
+
+// View-space box of one light cluster
+struct ClusterBox {
+    glm::vec3 min;
+    glm::vec3 max;
+};
+
+// Lights a cluster can hold, like a fixed-size light list in a clustered renderer
+constexpr u32 maxLightsPerCluster = 64;
+
+struct ClusterLights {
+    u32 count;
+    u16 indices[maxLightsPerCluster];
+};
+
+// 60 degree vertical FOV, 16:9, depth from 0.1 to 200
+constexpr float tanHalfFovY = 0.57735f;
+constexpr float aspect = 16.0f / 9.0f;
+constexpr float clusterNear = 0.1f;
+constexpr float clusterFar = 200.0f;
+
+// Clusters as in clustered forward shading: 16x9 screen tiles times exponential depth slices.
+// count is split into as many slices as needed.
+std::vector<ClusterBox> makeClusters(u32 count) {
+    constexpr u32 tilesX = 16;
+    constexpr u32 tilesY = 9;
+    const u32 slices = (count + tilesX * tilesY - 1) / (tilesX * tilesY);
+
+    std::vector<ClusterBox> clusters(count);
+    for(u32 i = 0; i != count; ++i) {
+        const u32 x = i % tilesX;
+        const u32 y = (i / tilesX) % tilesY;
+        const u32 z = i / (tilesX * tilesY);
+        const float d0 = clusterNear * std::pow(clusterFar / clusterNear, float(z) / float(slices));
+        const float d1 = clusterNear * std::pow(clusterFar / clusterNear, float(z + 1) / float(slices));
+
+        // Tile edges in NDC, scaled to view-space slopes
+        const float x0 = (2.0f * float(x) / tilesX - 1.0f) * tanHalfFovY * aspect;
+        const float x1 = (2.0f * float(x + 1) / tilesX - 1.0f) * tanHalfFovY * aspect;
+        const float y0 = (2.0f * float(y) / tilesY - 1.0f) * tanHalfFovY;
+        const float y1 = (2.0f * float(y + 1) / tilesY - 1.0f) * tanHalfFovY;
+
+        // Tile sides go through the eye: the box spans the corners at both depths. View looks down -Z.
+        clusters[i] = ClusterBox{
+            glm::vec3(std::min(x0 * d0, x0 * d1), std::min(y0 * d0, y0 * d1), -d1),
+            glm::vec3(std::max(x1 * d0, x1 * d1), std::max(y1 * d0, y1 * d1), -d0),
+        };
+    }
+    return clusters;
+}
+
+// Point lights inside the view frustum: xyz = view-space position, w = radius
+std::vector<glm::vec4> makeLights(u32 count, std::mt19937& rng) {
+    std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> depth(0.5f, 120.0f);
+    std::uniform_real_distribution<float> radius(1.0f, 8.0f);
+
+    std::vector<glm::vec4> lights(count);
+    for(glm::vec4& light : lights) {
+        const float d = depth(rng);
+        light = glm::vec4(unit(rng) * tanHalfFovY * aspect * d, unit(rng) * tanHalfFovY * d, -d, radius(rng));
+    }
+    return lights;
 }
 
 template<typename F>
@@ -151,6 +217,8 @@ Options parseOptions(int argc, char** argv) {
             opt.maxSamples = u32(std::atoi(value));
         } else if(key == "--budget-ms") {
             opt.budgetMs = u32(std::atoi(value));
+        } else if(key == "--lights") {
+            opt.lights = u32(std::atoi(value));
         } else {
             std::fprintf(stderr, "Unknown option %s\n", key.c_str());
             std::exit(1);
@@ -170,8 +238,52 @@ int main(int argc, char** argv) {
 
     std::mt19937 rng(42);
 
+    // Same lights for every cluster count, from their own seed
+    std::mt19937 lightRng(7);
+    const std::vector<glm::vec4> lights = makeLights(opt.lights, lightRng);
+    const u32 lightCount = u32(lights.size());
+
     std::printf("workload,mode,count,gap_us,hw_threads,workers,samples,median_ns,p10_ns,p90_ns,min_ns\n");
     for(const u32 count : opt.counts) {
+        if(opt.workload == "lights") {
+            const std::vector<ClusterBox> clusters = makeClusters(count);
+            std::vector<ClusterLights> clusterLights(count);
+
+            // Clustered shading's light assignment: every light's sphere against one cluster's box
+            const auto assign = [&](u32 i) {
+                const ClusterBox& box = clusters[i];
+                ClusterLights& out = clusterLights[i];
+                u32 n = 0;
+                for(u32 l = 0; l != lightCount; ++l) {
+                    const glm::vec3 pos = glm::vec3(lights[l]);
+                    const float radius = lights[l].w;
+                    const glm::vec3 d = pos - glm::clamp(pos, box.min, box.max);
+                    if(glm::dot(d, d) <= radius * radius && n != maxLightsPerCluster) {
+                        out.indices[n++] = u16(l);
+                    }
+                }
+                out.count = n;
+            };
+
+            const Stats seq = measure(opt, [&] {
+                for(u32 i = 0; i != count; ++i) {
+                    assign(i);
+                }
+            });
+            printRow(opt, "sequential", count, seq);
+            printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, assign); }));
+
+            // Also keeps the compiler from dropping the work
+            u64 total = 0;
+            u32 full = 0;
+            for(const ClusterLights& c : clusterLights) {
+                total += c.count;
+                full += c.count == maxLightsPerCluster ? 1u : 0u;
+            }
+            std::fprintf(stderr, "count %u: %.1f lights per cluster, %u full\n", count, double(total) / count, full);
+            continue;
+        }
+
         const std::vector<BenchObject> objects = makeObjects(count, rng);
         std::vector<Sphere> boundsWs(count);
         std::vector<u8> visible(count);
