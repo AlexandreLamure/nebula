@@ -1,6 +1,7 @@
-// Times parallelFor against a plain loop on nebula's frustum culling loop.
+// Times parallelFor against a plain loop on nebula's frustum culling and light cluster loops.
 // Prints one CSV row per (workload, mode, count) on stdout.
-// Set NEBULA_POOL_WORKERS to change the pool's worker count (default: hw threads - 1).
+// Set NEBULA_POOL_WORKERS to change the pool's worker count (default: hw threads - 1),
+// and NEBULA_POOL_SPIN_US to make idle workers poll that long before sleeping.
 
 #include <Camera.h>
 #include <ThreadPool.h>
@@ -20,6 +21,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <sys/resource.h>
+#endif
 
 using namespace nebula;
 
@@ -47,13 +56,15 @@ struct BenchObject {
 };
 
 struct Options {
-    std::string workload = "cull"; // "cull", "lights" (cluster light assignment) or "empty"
+    std::string workload = "cull"; // "cull", "lights" (cluster light assignment), "empty" or "wake"
     std::vector<u32> counts = { 16, 32, 64, 128, 187, 256, 512, 1024, 1532, 2048, 4096, 8192, 16384, 65536, 262144, 1048576 };
     u32 gapUs = 1000;    // Sleep before each timed call, like the rest of a frame
+    bool gapBusy = false; // Busy-wait the gap instead: the caller stays busy, only workers idle
     u32 minSamples = 50;
     u32 maxSamples = 2000;
     u32 budgetMs = 1500; // Stop sampling after this, once minSamples is reached
     u32 lights = 128;    // Point lights tested by each cluster in the "lights" workload
+    u32 grain = 32;      // parallelFor's minGrain; 32 gives the same chunks as the first pool
 };
 
 struct Stats {
@@ -62,7 +73,29 @@ struct Stats {
     double p10;
     double p90;
     double min;
+    double cpuNs;       // Process CPU time per call, all threads (spinning shows up here)
+    double ctxSwitches; // Context switches per call, -1 if unknown
 };
+
+// CPU time used by the whole process so far, and context switches
+struct CpuUsage {
+    double ns;
+    double ctxSwitches;
+};
+
+CpuUsage cpuUsage() {
+#ifdef _WIN32
+    FILETIME creation, exit, kernel, user;
+    GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user);
+    const auto ticks = [](FILETIME t) { return double((u64(t.dwHighDateTime) << 32) | t.dwLowDateTime); };
+    return CpuUsage{ (ticks(kernel) + ticks(user)) * 100.0, -1.0 }; // FILETIME ticks are 100 ns
+#else
+    rusage usage = {};
+    getrusage(RUSAGE_SELF, &usage);
+    const auto ns = [](timeval t) { return double(t.tv_sec) * 1e9 + double(t.tv_usec) * 1e3; };
+    return CpuUsage{ ns(usage.ru_utime) + ns(usage.ru_stime), double(usage.ru_nvcsw + usage.ru_nivcsw) };
+#endif
+}
 
 // Random objects around a camera at the origin looking down -Z
 std::vector<BenchObject> makeObjects(u32 count, std::mt19937& rng) {
@@ -100,19 +133,14 @@ struct ClusterBox {
     glm::vec3 max;
 };
 
-// Lights a cluster can hold, like a fixed-size light list in a clustered renderer
-constexpr u32 maxLightsPerCluster = 64;
+// Lights a cluster can hold, as in Scene::prepareLightClusters()
+constexpr u32 maxLightsPerCluster = 256;
 
-struct ClusterLights {
-    u32 count;
-    u16 indices[maxLightsPerCluster];
-};
-
-// 60 degree vertical FOV, 16:9, depth from 0.1 to 200
+// 60 degree vertical FOV, 16:9, depth slices from 0.1 to 1000 as in Scene.cpp
 constexpr float tanHalfFovY = 0.57735f;
 constexpr float aspect = 16.0f / 9.0f;
 constexpr float clusterNear = 0.1f;
-constexpr float clusterFar = 200.0f;
+constexpr float clusterFar = 1000.0f;
 
 // Clusters as in clustered forward shading: 16x9 screen tiles times exponential depth slices.
 // count is split into as many slices as needed.
@@ -158,6 +186,8 @@ std::vector<glm::vec4> makeLights(u32 count, std::mt19937& rng) {
     return lights;
 }
 
+void waitGap(const Options& opt);
+
 template<typename F>
 Stats measure(const Options& opt, F&& call) {
     using clock = std::chrono::steady_clock;
@@ -169,27 +199,111 @@ Stats measure(const Options& opt, F&& call) {
 
     std::vector<double> ns;
     ns.reserve(opt.maxSamples);
+    const CpuUsage cpuBefore = cpuUsage();
     const auto end = clock::now() + std::chrono::milliseconds(opt.budgetMs);
     while(ns.size() < opt.maxSamples && (ns.size() < opt.minSamples || clock::now() < end)) {
-        if(opt.gapUs) {
-            std::this_thread::sleep_for(std::chrono::microseconds(opt.gapUs));
-        }
+        waitGap(opt);
         const auto t0 = clock::now();
         call();
         const auto t1 = clock::now();
         ns.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count());
     }
+    const CpuUsage cpuAfter = cpuUsage();
+    const double calls = double(ns.size());
 
     std::sort(ns.begin(), ns.end());
     const auto pct = [&](double p) { return ns[size_t(p * double(ns.size() - 1))]; };
-    return Stats{ u32(ns.size()), pct(0.5), pct(0.1), pct(0.9), ns.front() };
+    return Stats{ u32(ns.size()), pct(0.5), pct(0.1), pct(0.9), ns.front(),
+        (cpuAfter.ns - cpuBefore.ns) / calls,
+        cpuAfter.ctxSwitches < 0.0 ? -1.0 : (cpuAfter.ctxSwitches - cpuBefore.ctxSwitches) / calls };
 }
 
 void printRow(const Options& opt, const char* mode, u32 count, const Stats& s) {
-    std::printf("%s,%s,%u,%u,%u,%u,%u,%.0f,%.0f,%.0f,%.0f\n",
+    std::printf("%s,%s,%u,%u,%u,%u,%u,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f\n",
         opt.workload.c_str(), mode, count, opt.gapUs, std::thread::hardware_concurrency(), ThreadPool::instance().workerCount(),
-        s.samples, s.median, s.p10, s.p90, s.min);
+        s.samples, s.median, s.p10, s.p90, s.min, s.cpuNs, s.ctxSwitches);
     std::fflush(stdout);
+}
+
+// Busy-waits, so an item takes a known time whatever the CPU
+void spinFor(std::chrono::nanoseconds duration) {
+    const auto end = std::chrono::steady_clock::now() + duration;
+    while(std::chrono::steady_clock::now() < end) {
+    }
+}
+
+// The rest of the frame, between two calls
+void waitGap(const Options& opt) {
+    if(opt.gapUs == 0) {
+        return;
+    }
+    if(opt.gapBusy) {
+        spinFor(std::chrono::microseconds(opt.gapUs));
+    } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(opt.gapUs));
+    }
+}
+
+// When does each thread start working, after parallelFor is called?
+// Prints, for the 1st, 2nd, ... thread to start, its delay over many calls.
+void runWake(const Options& opt) {
+    using clock = std::chrono::steady_clock;
+    const u32 threads = ThreadPool::instance().workerCount() + 1;
+    // 64 items of 5 us per thread: enough chunks for every worker, even late ones
+    const u32 count = 64 * threads;
+
+    static std::atomic<u32> callId{0};
+    static std::atomic<u32> arrivals{0};
+    std::vector<double> startNs(threads);
+    clock::time_point t0;
+
+    const auto item = [&](u32) {
+        thread_local u32 seenCall = ~0u;
+        const u32 call = callId.load(std::memory_order_relaxed);
+        if(seenCall != call) {
+            // First item this thread runs in this call: record its delay
+            seenCall = call;
+            const u32 slot = arrivals.fetch_add(1, std::memory_order_relaxed);
+            startNs[slot] = std::chrono::duration<double, std::nano>(clock::now() - t0).count();
+        }
+        spinFor(std::chrono::microseconds(5));
+    };
+
+    // delays[rank] = delay of the rank-th thread to start, one entry per call it started in
+    std::vector<std::vector<double>> delays(threads);
+    std::vector<u32> callsPerRank(threads, 0);
+    u32 calls = 0;
+
+    const auto end = clock::now() + std::chrono::milliseconds(opt.budgetMs);
+    for(u32 i = 0; i != 20 + opt.maxSamples && (calls < opt.minSamples || clock::now() < end); ++i) {
+        waitGap(opt);
+        callId.fetch_add(1, std::memory_order_relaxed);
+        arrivals.store(0, std::memory_order_relaxed);
+        t0 = clock::now();
+        parallelFor(count, item, opt.grain);
+        if(i < 20) {
+            continue; // Warm-up
+        }
+        ++calls;
+        const u32 started = arrivals.load(std::memory_order_relaxed);
+        std::sort(startNs.begin(), startNs.begin() + started);
+        for(u32 r = 0; r != started; ++r) {
+            delays[r].push_back(startNs[r]);
+        }
+    }
+
+    std::printf("workload,rank,gap_us,hw_threads,workers,calls,started_calls,median_ns,p10_ns,p90_ns,min_ns\n");
+    for(u32 r = 0; r != threads; ++r) {
+        std::vector<double>& d = delays[r];
+        if(d.empty()) {
+            std::printf("wake,%u,%u,%u,%u,%u,0,,,,\n", r + 1, opt.gapUs, std::thread::hardware_concurrency(), threads - 1, calls);
+            continue;
+        }
+        std::sort(d.begin(), d.end());
+        const auto pct = [&](double p) { return d[size_t(p * double(d.size() - 1))]; };
+        std::printf("wake,%u,%u,%u,%u,%u,%u,%.0f,%.0f,%.0f,%.0f\n", r + 1, opt.gapUs, std::thread::hardware_concurrency(),
+            threads - 1, calls, u32(d.size()), pct(0.5), pct(0.1), pct(0.9), d.front());
+    }
 }
 
 std::vector<u32> parseCounts(const char* arg) {
@@ -219,6 +333,10 @@ Options parseOptions(int argc, char** argv) {
             opt.budgetMs = u32(std::atoi(value));
         } else if(key == "--lights") {
             opt.lights = u32(std::atoi(value));
+        } else if(key == "--gap-busy") {
+            opt.gapBusy = std::atoi(value) != 0;
+        } else if(key == "--grain") {
+            opt.grain = u32(std::atoi(value));
         } else {
             std::fprintf(stderr, "Unknown option %s\n", key.c_str());
             std::exit(1);
@@ -232,6 +350,11 @@ Options parseOptions(int argc, char** argv) {
 int main(int argc, char** argv) {
     const Options opt = parseOptions(argc, argv);
 
+    if(opt.workload == "wake") {
+        runWake(opt);
+        return 0;
+    }
+
     Camera camera;
     camera.setView(glm::lookAt(glm::vec3(0.0f), glm::vec3(0.0f, 0.0f, -1.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
     const Frustum frustum = camera.buildFrustum();
@@ -243,26 +366,27 @@ int main(int argc, char** argv) {
     const std::vector<glm::vec4> lights = makeLights(opt.lights, lightRng);
     const u32 lightCount = u32(lights.size());
 
-    std::printf("workload,mode,count,gap_us,hw_threads,workers,samples,median_ns,p10_ns,p90_ns,min_ns\n");
+    std::printf("workload,mode,count,gap_us,hw_threads,workers,samples,median_ns,p10_ns,p90_ns,min_ns,cpu_ns,ctx_switches\n");
     for(const u32 count : opt.counts) {
         if(opt.workload == "lights") {
             const std::vector<ClusterBox> clusters = makeClusters(count);
-            std::vector<ClusterLights> clusterLights(count);
+            std::vector<u32> lightCounts(count);
+            std::vector<u32> lightScratch(size_t(count) * maxLightsPerCluster);
 
-            // Clustered shading's light assignment: every light's sphere against one cluster's box
+            // Same body as the parallelFor in Scene::prepareLightClusters()
             const auto assign = [&](u32 i) {
                 const ClusterBox& box = clusters[i];
-                ClusterLights& out = clusterLights[i];
+                u32* indices = &lightScratch[size_t(i) * maxLightsPerCluster];
                 u32 n = 0;
                 for(u32 l = 0; l != lightCount; ++l) {
                     const glm::vec3 pos = glm::vec3(lights[l]);
                     const float radius = lights[l].w;
                     const glm::vec3 d = pos - glm::clamp(pos, box.min, box.max);
                     if(glm::dot(d, d) <= radius * radius && n != maxLightsPerCluster) {
-                        out.indices[n++] = u16(l);
+                        indices[n++] = l;
                     }
                 }
-                out.count = n;
+                lightCounts[i] = n;
             };
 
             const Stats seq = measure(opt, [&] {
@@ -271,14 +395,14 @@ int main(int argc, char** argv) {
                 }
             });
             printRow(opt, "sequential", count, seq);
-            printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, assign); }));
+            printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, assign, opt.grain); }));
 
             // Also keeps the compiler from dropping the work
             u64 total = 0;
             u32 full = 0;
-            for(const ClusterLights& c : clusterLights) {
-                total += c.count;
-                full += c.count == maxLightsPerCluster ? 1u : 0u;
+            for(const u32 n : lightCounts) {
+                total += n;
+                full += n == maxLightsPerCluster ? 1u : 0u;
             }
             std::fprintf(stderr, "count %u: %.1f lights per cluster, %u full\n", count, double(total) / count, full);
             continue;
@@ -302,7 +426,7 @@ int main(int argc, char** argv) {
                 }
             });
             printRow(opt, "sequential", count, seq);
-            printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, cull); }));
+            printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, cull, opt.grain); }));
 
             // Also keeps the compiler from dropping the work
             u32 visibleCount = 0;
@@ -311,7 +435,7 @@ int main(int argc, char** argv) {
             }
             std::fprintf(stderr, "count %u: %.0f%% visible\n", count, 100.0 * visibleCount / count);
         } else {
-            printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, empty); }));
+            printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, empty, opt.grain); }));
         }
     }
 

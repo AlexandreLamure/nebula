@@ -1,0 +1,2 @@
+spin_us,workload,mode,count,gap_us,hw_threads,workers,samples,median_ns,p10_ns,p90_ns,min_ns,cpu_ns,ctx_switches
+2000,empty,pool,1532,1000,4,3,1373,724,498,1235,405,3241007,1.6

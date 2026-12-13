@@ -1,0 +1,5 @@
+workload,rank,gap_us,hw_threads,workers,calls,started_calls,median_ns,p10_ns,p90_ns,min_ns
+wake,1,0,4,3,2000,2000,1193,430,2284,85
+wake,2,0,4,3,2000,2000,2044,1197,5853,406
+wake,3,0,4,3,2000,2000,4146,1494,6895,720
+wake,4,0,4,3,2000,1962,6142,4892,7968,1709
