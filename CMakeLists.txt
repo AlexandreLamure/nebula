@@ -85,9 +85,14 @@ if(NEBULA_BUILD_BENCH)
     add_executable(bench_threadpool bench/bench_threadpool.cpp src/ThreadPool.cpp src/Camera.cpp src/utils.cpp)
     target_link_libraries(bench_threadpool Threads::Threads)
     target_compile_options(bench_threadpool PRIVATE ${COMPILE_OPTIONS})
-    # Always use the pool, so the sweep can find the real break-even point
     # Let NEBULA_POOL_WORKERS set the worker count, for the thread-count sweep
-    target_compile_definitions(bench_threadpool PRIVATE NEBULA_POOL_MIN_PARALLEL=1 NEBULA_POOL_WORKERS_FROM_ENV)
+    target_compile_definitions(bench_threadpool PRIVATE NEBULA_POOL_TUNING_FROM_ENV)
+
+    # Correctness check for the pool, worth running under -fsanitize=thread too
+    add_executable(stress_threadpool bench/stress_threadpool.cpp src/ThreadPool.cpp src/utils.cpp)
+    target_link_libraries(stress_threadpool Threads::Threads)
+    target_compile_options(stress_threadpool PRIVATE ${COMPILE_OPTIONS})
+    target_compile_definitions(stress_threadpool PRIVATE NEBULA_POOL_TUNING_FROM_ENV)
 endif()
 
 # Bake absolute paths so they do not depend on cwd or build-dir layout.
