@@ -1,6 +1,7 @@
 #include "ThreadPool.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace nebula {
 
@@ -11,7 +12,13 @@ ThreadPool& ThreadPool::instance() {
 
 ThreadPool::ThreadPool() {
     const u32 hw = std::max(1u, std::thread::hardware_concurrency());
-    const u32 workerCount = hw - 1; // -1 because the calling thread also works
+    u32 workerCount = hw - 1; // -1 because the calling thread also works
+#ifdef NEBULA_POOL_WORKERS_FROM_ENV
+    // Benchmarks only: NEBULA_POOL_WORKERS overrides the worker count
+    if(const char* env = std::getenv("NEBULA_POOL_WORKERS")) {
+        workerCount = u32(std::strtoul(env, nullptr, 10));
+    }
+#endif
     _workers.reserve(workerCount);
     for(u32 i = 0; i != workerCount; ++i) {
         _workers.emplace_back([this] { workerLoop(); });

@@ -86,7 +86,8 @@ if(NEBULA_BUILD_BENCH)
     target_link_libraries(bench_threadpool Threads::Threads)
     target_compile_options(bench_threadpool PRIVATE ${COMPILE_OPTIONS})
     # Always use the pool, so the sweep can find the real break-even point
-    target_compile_definitions(bench_threadpool PRIVATE NEBULA_POOL_MIN_PARALLEL=1)
+    # Let NEBULA_POOL_WORKERS set the worker count, for the thread-count sweep
+    target_compile_definitions(bench_threadpool PRIVATE NEBULA_POOL_MIN_PARALLEL=1 NEBULA_POOL_WORKERS_FROM_ENV)
 endif()
 
 # Bake absolute paths so they do not depend on cwd or build-dir layout.
