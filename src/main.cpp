@@ -17,6 +17,8 @@
 #include <iostream>
 #include <vector>
 #include <filesystem>
+#include <limits>
+#include <random>
 
 using namespace nebula;
 
@@ -27,6 +29,8 @@ static float sunAzimuth = 45.0f;
 static float sunIntensity = 7.0f;
 static float iblIntensity = 1.0f;
 static float exposure = 0.33f;
+
+static int randomLightCount = 256;
 
 static std::unique_ptr<Scene> scene;
 static std::shared_ptr<Texture> envmap;
@@ -126,6 +130,35 @@ void loadScene(const std::string& filename) {
     }
 }
 
+// Clustered lighting test: many small lights with random colors, spread over the scene's bounds
+void spawnRandomLights(u32 count) {
+    glm::vec3 boundsMin(std::numeric_limits<float>::max());
+    glm::vec3 boundsMax(-std::numeric_limits<float>::max());
+    for(const SceneObject& obj : scene->objects()) {
+        const Sphere sphere = obj.computeBoundingSphereWs();
+        boundsMin = glm::min(boundsMin, sphere._center - sphere._radius);
+        boundsMax = glm::max(boundsMax, sphere._center + sphere._radius);
+    }
+    if(boundsMin.x > boundsMax.x) {
+        return; // No objects
+    }
+
+    // Light radius scales with the scene, so each light covers a small part of it
+    const float sceneSize = glm::length(boundsMax - boundsMin);
+    std::mt19937 rng(count); // Same lights for the same count
+    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    std::uniform_real_distribution<float> radius(0.02f * sceneSize, 0.08f * sceneSize);
+
+    for(u32 i = 0; i != count; ++i) {
+        PointLight light;
+        light.setPosition(boundsMin + glm::vec3(unit(rng), unit(rng), unit(rng)) * (boundsMax - boundsMin));
+        light.setRadius(radius(rng));
+        const glm::vec3 hue = glm::vec3(unit(rng), unit(rng), unit(rng)) + 0.05f;
+        light.setColor(hue / std::max(std::max(hue.x, hue.y), hue.z) * 20.0f);
+        scene->addLight(std::move(light));
+    }
+}
+
 std::vector<std::string> listDataFiles(Span<const std::string> extensions = {}) {
     std::vector<std::string> files;
     for(auto&& entry : std::filesystem::directory_iterator(NEBULA_DATA_PATH)) {
@@ -205,6 +238,17 @@ void gui(ImGuiRenderer& imgui) {
             ImGui::DragFloat("Sun Azimuth", &sunAzimuth, 0.1f, 0.0f, 360.0f, "%.0f");
             ImGui::DragFloat("Sun Intensity", &sunIntensity, 0.05f, 0.0f, 100.0f, "%.1f");
             scene->setSun(sunAltitude, sunAzimuth, glm::vec3(sunIntensity));
+
+            ImGui::Separator();
+
+            ImGui::DragInt("Random lights", &randomLightCount, 1.0f, 1, 16384);
+            if(ImGui::Button("Add random lights")) {
+                spawnRandomLights(u32(randomLightCount));
+            }
+            ImGui::SameLine();
+            if(ImGui::Button("Clear point lights")) {
+                scene->clearLights();
+            }
 
             ImGui::EndMenu();
         }

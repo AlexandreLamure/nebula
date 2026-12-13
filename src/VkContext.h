@@ -23,13 +23,16 @@ class Texture;
 static constexpr u32 framesInFlight = 2;
 
 // Set 0 — frame (persistent, updated once per Scene::render):
-//   0: frame UBO, 1: lights SSBO, 2: env cubemap, 3: BRDF LUT
+//   0: frame UBO, 1: lights SSBO, 2: env cubemap, 3: BRDF LUT,
+//   4: light cluster ranges SSBO, 5: cluster light indices SSBO
 static constexpr u32 frameSet = 0;
-static constexpr u32 frameBindingCount = 4;
+static constexpr u32 frameBindingCount = 6;
 static constexpr u32 frameUboBinding = 0;
 static constexpr u32 frameLightsBinding = 1;
 static constexpr u32 frameEnvBinding = 2;
 static constexpr u32 frameBrdfBinding = 3;
+static constexpr u32 frameClustersBinding = 4;
+static constexpr u32 frameClusterLightsBinding = 5;
 
 // Set 1 — pass (pushed each draw/dispatch):
 //   0-3: sampled textures, 4: storage image
@@ -77,6 +80,10 @@ struct FrameResources {
     VkDeviceSize uboSize = 0;
     VkBuffer lights = VK_NULL_HANDLE;
     VkDeviceSize lightsSize = 0;
+    VkBuffer clusters = VK_NULL_HANDLE;      // Per cluster: offset and count in clusterLights
+    VkDeviceSize clustersSize = 0;
+    VkBuffer clusterLights = VK_NULL_HANDLE; // Light indices of all clusters, packed
+    VkDeviceSize clusterLightsSize = 0;
     const Texture* env = nullptr;
     const Texture* brdf = nullptr;
 };
