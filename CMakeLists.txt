@@ -82,18 +82,22 @@ target_compile_options(nebula PUBLIC ${COMPILE_OPTIONS})
 # ThreadPool micro-benchmark, off by default
 option(NEBULA_BUILD_BENCH "Build the ThreadPool benchmark" OFF)
 if(NEBULA_BUILD_BENCH)
-    add_executable(bench_threadpool bench/bench_threadpool.cpp src/ThreadPool.cpp src/Camera.cpp src/utils.cpp)
-    target_link_libraries(bench_threadpool Threads::Threads)
-    target_compile_options(bench_threadpool PRIVATE ${COMPILE_OPTIONS})
-    # Let NEBULA_POOL_WORKERS set the worker count, for the thread-count sweep
-    target_compile_definitions(bench_threadpool PRIVATE NEBULA_POOL_TUNING_FROM_ENV)
-
     # OpenMP is a contender in the benchmark only, never in nebula
     find_package(OpenMP)
-    if(OpenMP_CXX_FOUND)
-        target_link_libraries(bench_threadpool OpenMP::OpenMP_CXX)
-        target_compile_definitions(bench_threadpool PRIVATE NEBULA_BENCH_OPENMP)
-    endif()
+
+    # bench_threadpool_aligned: same, with the pool's shared counters on their own cache lines
+    foreach(bench bench_threadpool bench_threadpool_aligned)
+        add_executable(${bench} bench/bench_threadpool.cpp src/ThreadPool.cpp src/Camera.cpp src/utils.cpp)
+        target_link_libraries(${bench} Threads::Threads)
+        target_compile_options(${bench} PRIVATE ${COMPILE_OPTIONS})
+        # Let NEBULA_POOL_WORKERS, _SPIN_US and _GRAIN tune the pool, for the sweeps
+        target_compile_definitions(${bench} PRIVATE NEBULA_POOL_TUNING_FROM_ENV)
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(${bench} OpenMP::OpenMP_CXX)
+            target_compile_definitions(${bench} PRIVATE NEBULA_BENCH_OPENMP)
+        endif()
+    endforeach()
+    target_compile_definitions(bench_threadpool_aligned PRIVATE NEBULA_POOL_ALIGN_COUNTERS)
 
     # Correctness check for the pool, worth running under -fsanitize=thread too
     add_executable(stress_threadpool bench/stress_threadpool.cpp src/ThreadPool.cpp src/utils.cpp)

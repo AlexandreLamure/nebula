@@ -11,6 +11,13 @@
 #include <type_traits>
 #include <vector>
 
+// Benchmarks only: put the shared counters on their own cache lines
+#ifdef NEBULA_POOL_ALIGN_COUNTERS
+#define NEBULA_POOL_COUNTER_ALIGN alignas(64)
+#else
+#define NEBULA_POOL_COUNTER_ALIGN
+#endif
+
 namespace nebula {
 
 // Persistent threads that split a loop across all cores
@@ -33,7 +40,12 @@ class ThreadPool : NonMovable {
             }
             // About 4 chunks per thread for balance, at least minGrain items each
             const u32 threads = workerCount() + 1;
-            const u32 grain = std::max(std::max(minGrain, 1u), (count + threads * 4 - 1) / (threads * 4));
+            u32 grain = std::max(std::max(minGrain, 1u), (count + threads * 4 - 1) / (threads * 4));
+#ifdef NEBULA_POOL_TUNING_FROM_ENV
+            if(_fixedGrain != 0) {
+                grain = _fixedGrain; // Benchmarks only: force the chunk size
+            }
+#endif
 
             // A single chunk: waking a worker can only slow it down
             if(count <= grain || _workers.empty()) {
@@ -80,11 +92,14 @@ class ThreadPool : NonMovable {
 
         u32 _spinUs = 0;                   // Time a worker polls for a new job before sleeping
         std::atomic<u32> _latestJob{0};    // Copy of _job.id that spinning workers can read without the lock
+#ifdef NEBULA_POOL_TUNING_FROM_ENV
+        u32 _fixedGrain = 0;               // Chunk size forced by NEBULA_POOL_GRAIN, 0 = automatic
+#endif
 
         // Next unclaimed index (low 32 bits) tagged with the job id (high 32 bits),
         // so a thread still holding an old job cannot claim items of the new one
-        std::atomic<u64> _next{0};
-        std::atomic<u32> _done{0}; // Items finished; the job ends when it reaches count
+        NEBULA_POOL_COUNTER_ALIGN std::atomic<u64> _next{0};
+        NEBULA_POOL_COUNTER_ALIGN std::atomic<u32> _done{0}; // Items finished; the job ends when it reaches count
 
         std::vector<std::thread> _workers; // Worker threads; the caller is the extra one
 };
