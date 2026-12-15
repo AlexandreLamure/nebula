@@ -88,6 +88,13 @@ if(NEBULA_BUILD_BENCH)
     # Let NEBULA_POOL_WORKERS set the worker count, for the thread-count sweep
     target_compile_definitions(bench_threadpool PRIVATE NEBULA_POOL_TUNING_FROM_ENV)
 
+    # OpenMP is a contender in the benchmark only, never in nebula
+    find_package(OpenMP)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(bench_threadpool OpenMP::OpenMP_CXX)
+        target_compile_definitions(bench_threadpool PRIVATE NEBULA_BENCH_OPENMP)
+    endif()
+
     # Correctness check for the pool, worth running under -fsanitize=thread too
     add_executable(stress_threadpool bench/stress_threadpool.cpp src/ThreadPool.cpp src/utils.cpp)
     target_link_libraries(stress_threadpool Threads::Threads)
