@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -34,7 +35,8 @@ ThreadPool::ThreadPool() {
         _spinUs = u32(std::strtoul(env, nullptr, 10));
     }
     if(const char* env = std::getenv("NEBULA_POOL_GRAIN")) {
-        _fixedGrain = u32(std::strtoul(env, nullptr, 10));
+        _grainIsMinGrain = std::strcmp(env, "min") == 0;
+        _fixedGrain = u32(std::strtoul(env, nullptr, 10)); // 0 for "min"
     }
 #endif
     _workers.reserve(workerCount);

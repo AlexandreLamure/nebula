@@ -1,5 +1,6 @@
 // Times parallelFor against a plain loop on nebula's frustum culling and light cluster loops.
 // Prints one CSV row per (workload, mode, count) on stdout.
+// --workload synthetic: items of a set cost (--cost-ns), all equal or front-heavy (--shape).
 // --modes picks the contenders: sequential, pool (nebula's), typical (std::function queue
 // with futures) and openmp. Run OpenMP in its own process: its threads spin after each loop.
 // Set NEBULA_POOL_WORKERS to change the pool's worker count (default: hw threads - 1),
@@ -64,7 +65,7 @@ struct BenchObject {
 };
 
 struct Options {
-    std::string workload = "cull"; // "cull", "lights" (cluster light assignment), "empty" or "wake"
+    std::string workload = "cull"; // "cull", "lights" (cluster light assignment), "synthetic", "empty" or "wake"
     std::vector<u32> counts = { 16, 32, 64, 128, 187, 256, 512, 1024, 1532, 2048, 4096, 8192, 16384, 65536, 262144, 1048576 };
     u32 gapUs = 1000;    // Sleep before each timed call, like the rest of a frame
     bool gapBusy = false; // Busy-wait the gap instead: the caller stays busy, only workers idle
@@ -74,6 +75,10 @@ struct Options {
     u32 lights = 128;    // Point lights tested by each cluster in the "lights" workload
     u32 grain = 32;      // parallelFor's minGrain; 32 gives the same chunks as the first pool
     std::vector<std::string> modes = { "sequential", "pool" }; // Contenders to time
+    double costNs = 1000.0;      // Synthetic job: cost of a normal item
+    std::string shape = "even";  // Synthetic job: "even", or "front" (first 2% of items cost 50x)
+    double grainNs = 0.0;        // If set, minGrain = enough items for this much work (cost-based grain)
+    double cutoffNs = 0.0;       // If set, jobs with less work than this run as a plain loop
 };
 
 struct Stats {
@@ -196,6 +201,44 @@ std::vector<glm::vec4> makeLights(u32 count, std::mt19937& rng) {
 }
 
 void waitGap(const Options& opt);
+
+// Synthetic job: floating-point math with no memory traffic.
+// 4 independent chains keep a core's FP units busy, so two hyper-threads cannot both run at full speed.
+[[gnu::noinline]] float burn(u32 iterations, float seed) {
+    float a = seed;
+    float b = seed + 1.0f;
+    float c = seed + 2.0f;
+    float d = seed + 3.0f;
+    for(u32 k = 0; k != iterations; ++k) {
+        a = a * 0.9999f + 0.5f;
+        b = b * 0.9999f + 0.25f;
+        c = c * 0.9999f + 0.125f;
+        d = d * 0.9999f + 0.0625f;
+    }
+    return a + b + c + d;
+}
+
+// Nanoseconds per burn() iteration on this machine, best of a few runs
+double calibrateBurn() {
+    using clock = std::chrono::steady_clock;
+    constexpr u32 iterations = 20'000'000;
+    double best = 1e30;
+    volatile float sink = 0.0f;
+    for(u32 run = 0; run != 5; ++run) {
+        const auto t0 = clock::now();
+        sink = sink + burn(iterations, float(run));
+        best = std::min(best, std::chrono::duration<double, std::nano>(clock::now() - t0).count());
+    }
+    return best / iterations;
+}
+
+// Synthetic job shapes
+constexpr u32 heavyFactor = 50;      // A heavy item costs this many normal ones
+constexpr u32 heavyPerMille = 20;    // "front": the first 2% of items are heavy
+
+u32 heavyCount(const Options& opt, u32 count) {
+    return opt.shape == "front" ? std::max(1u, count * heavyPerMille / 1000) : 0;
+}
 
 template<typename F>
 Stats measure(const Options& opt, F&& call) {
@@ -332,6 +375,25 @@ TypicalPool& typicalPool() {
     return pool;
 }
 
+// The caller's estimate for the synthetic job: the average cost of an item
+double averageCostNs(const Options& opt, u32 count) {
+    const double heavy = double(heavyCount(opt, count));
+    return opt.costNs * (double(count) + heavy * (heavyFactor - 1)) / double(count);
+}
+
+// The minGrain the pool gets: --grain, or enough items for --grain-ns of work
+u32 minGrainFor(const Options& opt, u32 count) {
+    if(opt.grainNs <= 0.0) {
+        return opt.grain;
+    }
+    return u32(std::max(1.0, std::ceil(opt.grainNs / averageCostNs(opt, count))));
+}
+
+// --cutoff-ns: too little work to be worth waking anyone
+bool belowCutoff(const Options& opt, u32 count) {
+    return opt.cutoffNs > 0.0 && double(count) * averageCostNs(opt, count) < opt.cutoffNs;
+}
+
 // Times fn(i) for i in [0, count) with every contender in --modes
 template<typename F>
 void runModes(const Options& opt, u32 count, const F& fn) {
@@ -343,7 +405,17 @@ void runModes(const Options& opt, u32 count, const F& fn) {
         }));
     }
     if(hasMode(opt, "pool")) {
-        printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, fn, opt.grain); }));
+        const bool inline_ = belowCutoff(opt, count);
+        printRow(opt, "pool", count, measure(opt, [&] {
+            if(inline_) {
+                // What the pool does below its cutoff: a plain loop
+                for(u32 i = 0; i != count; ++i) {
+                    fn(i);
+                }
+            } else {
+                parallelFor(count, fn, minGrainFor(opt, count));
+            }
+        }));
     }
     if(hasMode(opt, "typical")) {
         const u32 grain = chunkGrain(count, opt.grain);
@@ -417,6 +489,14 @@ Options parseOptions(int argc, char** argv) {
             opt.gapBusy = std::atoi(value) != 0;
         } else if(key == "--grain") {
             opt.grain = u32(std::atoi(value));
+        } else if(key == "--cost-ns") {
+            opt.costNs = std::atof(value);
+        } else if(key == "--shape") {
+            opt.shape = value;
+        } else if(key == "--cutoff-ns") {
+            opt.cutoffNs = std::atof(value);
+        } else if(key == "--grain-ns") {
+            opt.grainNs = std::atof(value);
         } else if(key == "--modes") {
             opt.modes = parseModes(value);
         } else {
@@ -454,7 +534,26 @@ int main(int argc, char** argv) {
     const u32 lightCount = u32(lights.size());
 
     std::printf("workload,mode,count,gap_us,hw_threads,workers,samples,median_ns,p10_ns,p90_ns,min_ns,cpu_ns,ctx_switches\n");
+    // Synthetic job: iterations of burn() per normal item, from this machine's speed
+    u32 burnIterations = 0;
+    if(opt.workload == "synthetic") {
+        const double nsPerIteration = calibrateBurn();
+        burnIterations = u32(std::max(0.0, std::round(opt.costNs / nsPerIteration)));
+        std::fprintf(stderr, "burn: %.3f ns per iteration, %u per item\n", nsPerIteration, burnIterations);
+    }
+
     for(const u32 count : opt.counts) {
+        if(opt.workload == "synthetic") {
+            const u32 heavy = heavyCount(opt, count);
+            std::vector<float> results(count);
+            const auto item = [&](u32 i) {
+                const u32 iterations = i < heavy ? burnIterations * heavyFactor : burnIterations;
+                results[i] = burn(iterations, float(i));
+            };
+            runModes(opt, count, item);
+            continue;
+        }
+
         if(opt.workload == "lights") {
             const std::vector<ClusterBox> clusters = makeClusters(count);
             std::vector<u32> lightCounts(count);

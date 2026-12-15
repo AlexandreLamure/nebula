@@ -44,6 +44,8 @@ class ThreadPool : NonMovable {
 #ifdef NEBULA_POOL_TUNING_FROM_ENV
             if(_fixedGrain != 0) {
                 grain = _fixedGrain; // Benchmarks only: force the chunk size
+            } else if(_grainIsMinGrain) {
+                grain = std::max(minGrain, 1u); // Benchmarks only: no 4-chunks-per-thread floor
             }
 #endif
 
@@ -94,6 +96,7 @@ class ThreadPool : NonMovable {
         std::atomic<u32> _latestJob{0};    // Copy of _job.id that spinning workers can read without the lock
 #ifdef NEBULA_POOL_TUNING_FROM_ENV
         u32 _fixedGrain = 0;               // Chunk size forced by NEBULA_POOL_GRAIN, 0 = automatic
+        bool _grainIsMinGrain = false;     // NEBULA_POOL_GRAIN=min: chunks of exactly minGrain items
 #endif
 
         // Next unclaimed index (low 32 bits) tagged with the job id (high 32 bits),
