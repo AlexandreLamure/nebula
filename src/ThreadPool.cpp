@@ -26,12 +26,15 @@ ThreadPool::ThreadPool() {
     const u32 hw = std::max(1u, std::thread::hardware_concurrency());
     u32 workerCount = hw - 1; // -1 because the calling thread also works
 #ifdef NEBULA_POOL_TUNING_FROM_ENV
-    // Benchmarks only: environment variables override the worker count and spin time
+    // Benchmarks only: environment variables override the worker count, spin time and chunk size
     if(const char* env = std::getenv("NEBULA_POOL_WORKERS")) {
         workerCount = u32(std::strtoul(env, nullptr, 10));
     }
     if(const char* env = std::getenv("NEBULA_POOL_SPIN_US")) {
         _spinUs = u32(std::strtoul(env, nullptr, 10));
+    }
+    if(const char* env = std::getenv("NEBULA_POOL_GRAIN")) {
+        _fixedGrain = u32(std::strtoul(env, nullptr, 10));
     }
 #endif
     _workers.reserve(workerCount);
