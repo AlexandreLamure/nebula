@@ -1,7 +1,11 @@
 // Times parallelFor against a plain loop on nebula's frustum culling and light cluster loops.
 // Prints one CSV row per (workload, mode, count) on stdout.
+// --modes picks the contenders: sequential, pool (nebula's), typical (std::function queue
+// with futures) and openmp. Run OpenMP in its own process: its threads spin after each loop.
 // Set NEBULA_POOL_WORKERS to change the pool's worker count (default: hw threads - 1),
 // and NEBULA_POOL_SPIN_US to make idle workers poll that long before sleeping.
+
+#include "typical_pool.h"
 
 #include <Camera.h>
 #include <ThreadPool.h>
@@ -21,6 +25,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef NEBULA_BENCH_OPENMP
+#include <omp.h>
+#endif
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -65,6 +73,7 @@ struct Options {
     u32 budgetMs = 1500; // Stop sampling after this, once minSamples is reached
     u32 lights = 128;    // Point lights tested by each cluster in the "lights" workload
     u32 grain = 32;      // parallelFor's minGrain; 32 gives the same chunks as the first pool
+    std::vector<std::string> modes = { "sequential", "pool" }; // Contenders to time
 };
 
 struct Stats {
@@ -306,6 +315,77 @@ void runWake(const Options& opt) {
     }
 }
 
+bool hasMode(const Options& opt, const char* mode) {
+    return std::find(opt.modes.begin(), opt.modes.end(), mode) != opt.modes.end();
+}
+
+// Same chunk size as ThreadPool::parallelFor, so every contender gets the same chunks
+u32 chunkGrain(u32 count, u32 minGrain) {
+    const u32 threads = ThreadPool::instance().workerCount() + 1;
+    return std::max(std::max(minGrain, 1u), (count + threads * 4 - 1) / (threads * 4));
+}
+
+// Built on first use only, so its threads do not exist in other runs
+TypicalPool& typicalPool() {
+    // As many threads as the pool plus its caller; here the caller only waits
+    static TypicalPool pool(ThreadPool::instance().workerCount() + 1);
+    return pool;
+}
+
+// Times fn(i) for i in [0, count) with every contender in --modes
+template<typename F>
+void runModes(const Options& opt, u32 count, const F& fn) {
+    if(hasMode(opt, "sequential")) {
+        printRow(opt, "sequential", count, measure(opt, [&] {
+            for(u32 i = 0; i != count; ++i) {
+                fn(i);
+            }
+        }));
+    }
+    if(hasMode(opt, "pool")) {
+        printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, fn, opt.grain); }));
+    }
+    if(hasMode(opt, "typical")) {
+        const u32 grain = chunkGrain(count, opt.grain);
+        printRow(opt, "typical", count, measure(opt, [&] { typicalParallelFor(typicalPool(), count, grain, fn); }));
+    }
+    if(hasMode(opt, "openmp")) {
+#ifdef NEBULA_BENCH_OPENMP
+        const int grain = int(chunkGrain(count, opt.grain));
+        // OMP_WAIT_POLICY=passive makes idle threads sleep at once instead of spinning
+        const char* policy = std::getenv("OMP_WAIT_POLICY");
+        const bool passive = policy && (std::strcmp(policy, "passive") == 0 || std::strcmp(policy, "PASSIVE") == 0);
+        printRow(opt, passive ? "openmp-passive" : "openmp", count, measure(opt, [&] {
+            // Threads take grain items at a time, like the pool's chunks
+            #pragma omp parallel for schedule(dynamic, grain)
+            for(int i = 0; i < int(count); ++i) {
+                fn(u32(i));
+            }
+        }));
+#else
+        std::fprintf(stderr, "Built without OpenMP\n");
+        std::exit(1);
+#endif
+    }
+}
+
+std::vector<std::string> parseModes(const char* arg) {
+    std::vector<std::string> modes;
+    std::string mode;
+    for(const char* p = arg; ; ++p) {
+        if(*p == ',' || *p == '\0') {
+            modes.push_back(mode);
+            mode.clear();
+            if(*p == '\0') {
+                break;
+            }
+        } else {
+            mode += *p;
+        }
+    }
+    return modes;
+}
+
 std::vector<u32> parseCounts(const char* arg) {
     std::vector<u32> counts;
     for(const char* p = arg; *p; ) {
@@ -337,6 +417,8 @@ Options parseOptions(int argc, char** argv) {
             opt.gapBusy = std::atoi(value) != 0;
         } else if(key == "--grain") {
             opt.grain = u32(std::atoi(value));
+        } else if(key == "--modes") {
+            opt.modes = parseModes(value);
         } else {
             std::fprintf(stderr, "Unknown option %s\n", key.c_str());
             std::exit(1);
@@ -349,6 +431,11 @@ Options parseOptions(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     const Options opt = parseOptions(argc, argv);
+
+#ifdef NEBULA_BENCH_OPENMP
+    // Same thread count as the pool plus its caller
+    omp_set_num_threads(int(ThreadPool::instance().workerCount() + 1));
+#endif
 
     if(opt.workload == "wake") {
         runWake(opt);
@@ -389,13 +476,7 @@ int main(int argc, char** argv) {
                 lightCounts[i] = n;
             };
 
-            const Stats seq = measure(opt, [&] {
-                for(u32 i = 0; i != count; ++i) {
-                    assign(i);
-                }
-            });
-            printRow(opt, "sequential", count, seq);
-            printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, assign, opt.grain); }));
+            runModes(opt, count, assign);
 
             // Also keeps the compiler from dropping the work
             u64 total = 0;
@@ -420,13 +501,7 @@ int main(int argc, char** argv) {
         const auto empty = [](u32) {};
 
         if(opt.workload == "cull") {
-            const Stats seq = measure(opt, [&] {
-                for(u32 i = 0; i != count; ++i) {
-                    cull(i);
-                }
-            });
-            printRow(opt, "sequential", count, seq);
-            printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, cull, opt.grain); }));
+            runModes(opt, count, cull);
 
             // Also keeps the compiler from dropping the work
             u32 visibleCount = 0;
@@ -435,7 +510,7 @@ int main(int argc, char** argv) {
             }
             std::fprintf(stderr, "count %u: %.0f%% visible\n", count, 100.0 * visibleCount / count);
         } else {
-            printRow(opt, "pool", count, measure(opt, [&] { parallelFor(count, empty, opt.grain); }));
+            runModes(opt, count, empty);
         }
     }
 
