@@ -551,7 +551,7 @@ Options parseOptions(int argc, char** argv) {
 // Bounding sphere of every mesh of a glTF file, one mesh per item.
 // Meshes differ in vertex count, so the job is uneven.
 void runMeshes(const Options& opt) {
-    const std::vector<std::vector<Vertex>> meshes = loadGltfMeshes(opt.gltf);
+    const std::vector<std::vector<glm::vec3>> meshes = loadGltfMeshes(opt.gltf);
     if(meshes.empty()) {
         std::exit(1);
     }
@@ -560,7 +560,7 @@ void runMeshes(const Options& opt) {
     // How uneven: vertex counts, and the equal split's limit if time follows vertex count
     std::vector<u64> sizes;
     u64 total = 0;
-    for(const std::vector<Vertex>& mesh : meshes) {
+    for(const std::vector<glm::vec3>& mesh : meshes) {
         sizes.push_back(mesh.size());
         total += mesh.size();
     }
@@ -593,17 +593,18 @@ void runMeshes(const Options& opt) {
     }
 
     std::vector<Sphere> spheres(count);
-    // Same body as StaticMesh's constructor
+    // Same math as StaticMesh's constructor, on positions only: with full 60-byte
+    // vertices, the job is limited by memory bandwidth (3.0x at most on the i9), not by the split
     const auto sphere = [&](u32 i) {
-        const std::vector<Vertex>& vertices = meshes[i];
+        const std::vector<glm::vec3>& positions = meshes[i];
         glm::vec3 center(0.0f);
-        for(const Vertex& vertex : vertices) {
-            center += vertex.position;
+        for(const glm::vec3& position : positions) {
+            center += position;
         }
-        center /= float(vertices.size());
+        center /= float(positions.size());
         float radius = 0.0f;
-        for(const Vertex& vertex : vertices) {
-            radius = std::max(radius, glm::distance(vertex.position, center));
+        for(const glm::vec3& position : positions) {
+            radius = std::max(radius, glm::distance(position, center));
         }
         spheres[i] = Sphere(center, radius * 1.001f); // Small safety margin
     };

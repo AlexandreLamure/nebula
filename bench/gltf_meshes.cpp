@@ -26,8 +26,8 @@ void collectNodes(const tinygltf::Model& gltf, int node, std::set<int>& nodes) {
     }
 }
 
-// Copies the POSITION accessor into vertices[].position
-bool readPositions(const tinygltf::Model& gltf, const tinygltf::Accessor& accessor, std::vector<Vertex>& vertices) {
+// Copies the POSITION accessor into positions
+bool readPositions(const tinygltf::Model& gltf, const tinygltf::Accessor& accessor, std::vector<glm::vec3>& positions) {
     if(accessor.componentType != TINYGLTF_COMPONENT_TYPE_FLOAT || accessor.type != TINYGLTF_TYPE_VEC3
         || accessor.sparse.isSparse || accessor.bufferView < 0) {
         return false;
@@ -35,16 +35,16 @@ bool readPositions(const tinygltf::Model& gltf, const tinygltf::Accessor& access
     const tinygltf::BufferView& view = gltf.bufferViews[accessor.bufferView];
     const size_t stride = view.byteStride ? view.byteStride : 3 * sizeof(float);
     const unsigned char* data = gltf.buffers[view.buffer].data.data() + view.byteOffset + accessor.byteOffset;
-    vertices.resize(accessor.count);
+    positions.resize(accessor.count);
     for(size_t i = 0; i != accessor.count; ++i) {
-        std::memcpy(&vertices[i].position, data + i * stride, 3 * sizeof(float));
+        std::memcpy(&positions[i], data + i * stride, 3 * sizeof(float));
     }
     return true;
 }
 
 }
 
-std::vector<std::vector<Vertex>> loadGltfMeshes(const std::string& path) {
+std::vector<std::vector<glm::vec3>> loadGltfMeshes(const std::string& path) {
     tinygltf::Model gltf;
     tinygltf::TinyGLTF loader;
     // Images embedded in a .glb still reach this callback: skip them
@@ -72,7 +72,7 @@ std::vector<std::vector<Vertex>> loadGltfMeshes(const std::string& path) {
         }
     }
 
-    std::vector<std::vector<Vertex>> meshes;
+    std::vector<std::vector<glm::vec3>> meshes;
     u32 skipped = 0;
     for(const int node : nodes) {
         const int mesh = gltf.nodes[node].mesh;
@@ -85,12 +85,12 @@ std::vector<std::vector<Vertex>> loadGltfMeshes(const std::string& path) {
             if(prim.mode != TINYGLTF_MODE_TRIANGLES || position == prim.attributes.end()) {
                 continue;
             }
-            std::vector<Vertex> vertices;
-            if(!readPositions(gltf, gltf.accessors[position->second], vertices) || vertices.empty()) {
+            std::vector<glm::vec3> positions;
+            if(!readPositions(gltf, gltf.accessors[position->second], positions) || positions.empty()) {
                 ++skipped;
                 continue;
             }
-            meshes.push_back(std::move(vertices));
+            meshes.push_back(std::move(positions));
         }
     }
     if(skipped) {
