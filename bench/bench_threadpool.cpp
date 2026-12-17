@@ -1,12 +1,14 @@
 // Times parallelFor against a plain loop on nebula's frustum culling and light cluster loops.
 // Prints one CSV row per (workload, mode, count) on stdout.
 // --workload synthetic: items of a set cost (--cost-ns), all equal or front-heavy (--shape).
+// --workload meshes: StaticMesh's bounding sphere, one item per mesh of a glTF file (--gltf).
 // --modes picks the contenders: sequential, pool (nebula's), static (one equal slice per thread),
 // static-peritem (same, fn called through a std::function per item),
 // typical (std::function queue with futures), openmp and openmp-static. Run OpenMP in its own process: its threads spin after each loop.
 // Set NEBULA_POOL_WORKERS to change the pool's worker count (default: hw threads - 1),
 // and NEBULA_POOL_SPIN_US to make idle workers poll that long before sleeping.
 
+#include "gltf_meshes.h"
 #include "static_pool.h"
 #include "typical_pool.h"
 
@@ -70,6 +72,7 @@ struct BenchObject {
 struct Options {
     std::string workload = "cull"; // "cull", "lights" (cluster light assignment), "synthetic", "empty", "wake"
                                    // or "lightslices" (one thread: cost of each depth slice and of each static slice)
+                                   // or "meshes" (bounding sphere per mesh of --gltf)
     std::vector<u32> counts = { 16, 32, 64, 128, 187, 256, 512, 1024, 1532, 2048, 4096, 8192, 16384, 65536, 262144, 1048576 };
     u32 gapUs = 1000;    // Sleep before each timed call, like the rest of a frame
     bool gapBusy = false; // Busy-wait the gap instead: the caller stays busy, only workers idle
@@ -84,6 +87,7 @@ struct Options {
     double grainNs = 0.0;        // If set, minGrain = enough items for this much work (cost-based grain)
     double cutoffNs = 0.0;       // If set, jobs with less work than this run as a plain loop
     std::vector<u32> parts = { 4, 32 }; // lightslices: thread counts of the equal splits to time
+    std::string gltf;            // meshes: the scene to load
 };
 
 struct Stats {
@@ -530,6 +534,8 @@ Options parseOptions(int argc, char** argv) {
             opt.cutoffNs = std::atof(value);
         } else if(key == "--grain-ns") {
             opt.grainNs = std::atof(value);
+        } else if(key == "--gltf") {
+            opt.gltf = value;
         } else if(key == "--parts") {
             opt.parts = parseCounts(value);
         } else if(key == "--modes") {
@@ -540,6 +546,75 @@ Options parseOptions(int argc, char** argv) {
         }
     }
     return opt;
+}
+
+// Bounding sphere of every mesh of a glTF file, one mesh per item.
+// Meshes differ in vertex count, so the job is uneven.
+void runMeshes(const Options& opt) {
+    const std::vector<std::vector<Vertex>> meshes = loadGltfMeshes(opt.gltf);
+    if(meshes.empty()) {
+        std::exit(1);
+    }
+    const u32 count = u32(meshes.size());
+
+    // How uneven: vertex counts, and the equal split's limit if time follows vertex count
+    std::vector<u64> sizes;
+    u64 total = 0;
+    for(const std::vector<Vertex>& mesh : meshes) {
+        sizes.push_back(mesh.size());
+        total += mesh.size();
+    }
+    std::vector<u64> sorted = sizes;
+    std::sort(sorted.begin(), sorted.end());
+    u64 top = 0; // Vertices in the largest 1% of meshes
+    for(u32 i = 0; i != std::max(1u, count / 100); ++i) {
+        top += sorted[count - 1 - i];
+    }
+    std::fprintf(stderr, "%u meshes, %llu vertices: min %llu, median %llu, max %llu; largest 1%% hold %.0f%%\n", count,
+        (unsigned long long)total, (unsigned long long)sorted.front(), (unsigned long long)sorted[count / 2],
+        (unsigned long long)sorted.back(), 100.0 * double(top) / double(total));
+    std::vector<u32> threadCounts = { ThreadPool::instance().workerCount() + 1 };
+    for(const u32 threads : { 4u, 32u }) {
+        if(threads != threadCounts[0]) {
+            threadCounts.push_back(threads); // Also the i7's and i9's thread counts
+        }
+    }
+    for(const u32 threads : threadCounts) {
+        u64 slowest = 0; // Same slices as StaticPool
+        for(u32 k = 0; k != threads; ++k) {
+            u64 slice = 0;
+            for(u32 i = u32(u64(count) * k / threads); i != u32(u64(count) * (k + 1) / threads); ++i) {
+                slice += sizes[i];
+            }
+            slowest = std::max(slowest, slice);
+        }
+        std::fprintf(stderr, "equal split on %u threads: at most %.2fx (biggest slice %.0f%% of the vertices)\n",
+            threads, double(total) / double(slowest), 100.0 * double(slowest) / double(total));
+    }
+
+    std::vector<Sphere> spheres(count);
+    // Same body as StaticMesh's constructor
+    const auto sphere = [&](u32 i) {
+        const std::vector<Vertex>& vertices = meshes[i];
+        glm::vec3 center(0.0f);
+        for(const Vertex& vertex : vertices) {
+            center += vertex.position;
+        }
+        center /= float(vertices.size());
+        float radius = 0.0f;
+        for(const Vertex& vertex : vertices) {
+            radius = std::max(radius, glm::distance(vertex.position, center));
+        }
+        spheres[i] = Sphere(center, radius * 1.001f); // Small safety margin
+    };
+    runModes(opt, count, sphere);
+
+    // Also keeps the compiler from dropping the work
+    float sum = 0.0f;
+    for(const Sphere& s : spheres) {
+        sum += s._radius;
+    }
+    std::fprintf(stderr, "sum of radii %.1f\n", double(sum));
 }
 
 // Light assignment of clusters [begin, end) on this thread; returns the lights found
@@ -628,6 +703,11 @@ int main(int argc, char** argv) {
         const double nsPerIteration = calibrateBurn();
         burnIterations = u32(std::max(0.0, std::round(opt.costNs / nsPerIteration)));
         std::fprintf(stderr, "burn: %.3f ns per iteration, %u per item\n", nsPerIteration, burnIterations);
+    }
+
+    if(opt.workload == "meshes") {
+        runMeshes(opt); // One job: the file sets the item count
+        return 0;
     }
 
     for(const u32 count : opt.counts) {
