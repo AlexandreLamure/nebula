@@ -99,6 +99,32 @@ if(NEBULA_BUILD_BENCH)
     endforeach()
     target_compile_definitions(bench_threadpool_aligned PRIVATE NEBULA_POOL_ALIGN_COUNTERS)
 
+    # How workers call the user's function; bench_threadpool uses the thunk
+    foreach(variant stdfn:NEBULA_POOL_CALL_STD_FUNCTION peritem:NEBULA_POOL_CALL_PER_ITEM fnref:NEBULA_POOL_CALL_FUNCTION_REF)
+        string(REPLACE ":" ";" parts ${variant})
+        list(GET parts 0 suffix)
+        list(GET parts 1 define)
+        if(suffix STREQUAL "fnref")
+            # std::function_ref is C++26: build it only where the library has it
+            include(CheckCXXSourceCompiles)
+            set(CMAKE_CXX_STANDARD 26) # The check compiles with this standard
+            check_cxx_source_compiles("#include <functional>\nint main() { auto f = [] {}; std::function_ref<void()> r = f; r(); }" NEBULA_HAS_FUNCTION_REF)
+            set(CMAKE_CXX_STANDARD 20)
+            if(NOT NEBULA_HAS_FUNCTION_REF)
+                message(STATUS "No std::function_ref: skipping bench_threadpool_fnref")
+                continue()
+            endif()
+        endif()
+        set(bench bench_threadpool_${suffix})
+        add_executable(${bench} bench/bench_threadpool.cpp src/ThreadPool.cpp src/Camera.cpp src/utils.cpp)
+        target_link_libraries(${bench} Threads::Threads)
+        target_compile_options(${bench} PRIVATE ${COMPILE_OPTIONS})
+        target_compile_definitions(${bench} PRIVATE NEBULA_POOL_TUNING_FROM_ENV ${define})
+        if(suffix STREQUAL "fnref")
+            set_target_properties(${bench} PROPERTIES CXX_STANDARD 26)
+        endif()
+    endforeach()
+
     # Correctness check for the pool, worth running under -fsanitize=thread too
     add_executable(stress_threadpool bench/stress_threadpool.cpp src/ThreadPool.cpp src/utils.cpp)
     target_link_libraries(stress_threadpool Threads::Threads)

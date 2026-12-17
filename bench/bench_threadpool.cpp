@@ -1,11 +1,13 @@
 // Times parallelFor against a plain loop on nebula's frustum culling and light cluster loops.
 // Prints one CSV row per (workload, mode, count) on stdout.
 // --workload synthetic: items of a set cost (--cost-ns), all equal or front-heavy (--shape).
-// --modes picks the contenders: sequential, pool (nebula's), typical (std::function queue
-// with futures) and openmp. Run OpenMP in its own process: its threads spin after each loop.
+// --modes picks the contenders: sequential, pool (nebula's), static (one equal slice per thread),
+// static-peritem (same, fn called through a std::function per item),
+// typical (std::function queue with futures), openmp and openmp-static. Run OpenMP in its own process: its threads spin after each loop.
 // Set NEBULA_POOL_WORKERS to change the pool's worker count (default: hw threads - 1),
 // and NEBULA_POOL_SPIN_US to make idle workers poll that long before sleeping.
 
+#include "static_pool.h"
 #include "typical_pool.h"
 
 #include <Camera.h>
@@ -21,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -65,7 +68,8 @@ struct BenchObject {
 };
 
 struct Options {
-    std::string workload = "cull"; // "cull", "lights" (cluster light assignment), "synthetic", "empty" or "wake"
+    std::string workload = "cull"; // "cull", "lights" (cluster light assignment), "synthetic", "empty", "wake"
+                                   // or "lightslices" (one thread: cost of each depth slice and of each static slice)
     std::vector<u32> counts = { 16, 32, 64, 128, 187, 256, 512, 1024, 1532, 2048, 4096, 8192, 16384, 65536, 262144, 1048576 };
     u32 gapUs = 1000;    // Sleep before each timed call, like the rest of a frame
     bool gapBusy = false; // Busy-wait the gap instead: the caller stays busy, only workers idle
@@ -79,6 +83,7 @@ struct Options {
     std::string shape = "even";  // Synthetic job: "even", or "front" (first 2% of items cost 50x)
     double grainNs = 0.0;        // If set, minGrain = enough items for this much work (cost-based grain)
     double cutoffNs = 0.0;       // If set, jobs with less work than this run as a plain loop
+    std::vector<u32> parts = { 4, 32 }; // lightslices: thread counts of the equal splits to time
 };
 
 struct Stats {
@@ -375,6 +380,13 @@ TypicalPool& typicalPool() {
     return pool;
 }
 
+// Built on first use only, so its threads do not exist in other runs
+StaticPool& staticPool() {
+    // Same workers as the pool; the caller takes slice 0
+    static StaticPool pool(ThreadPool::instance().workerCount());
+    return pool;
+}
+
 // The caller's estimate for the synthetic job: the average cost of an item
 double averageCostNs(const Options& opt, u32 count) {
     const double heavy = double(heavyCount(opt, count));
@@ -417,6 +429,13 @@ void runModes(const Options& opt, u32 count, const F& fn) {
             }
         }));
     }
+    if(hasMode(opt, "static")) {
+        printRow(opt, "static", count, measure(opt, [&] { staticPool().parallelFor(count, fn); }));
+    }
+    if(hasMode(opt, "static-peritem")) {
+        const std::function<void(u32)> each = fn;
+        printRow(opt, "static-peritem", count, measure(opt, [&] { staticPool().parallelForPerItem(count, each); }));
+    }
     if(hasMode(opt, "typical")) {
         const u32 grain = chunkGrain(count, opt.grain);
         printRow(opt, "typical", count, measure(opt, [&] { typicalParallelFor(typicalPool(), count, grain, fn); }));
@@ -430,6 +449,20 @@ void runModes(const Options& opt, u32 count, const F& fn) {
         printRow(opt, passive ? "openmp-passive" : "openmp", count, measure(opt, [&] {
             // Threads take grain items at a time, like the pool's chunks
             #pragma omp parallel for schedule(dynamic, grain)
+            for(int i = 0; i < int(count); ++i) {
+                fn(u32(i));
+            }
+        }));
+#else
+        std::fprintf(stderr, "Built without OpenMP\n");
+        std::exit(1);
+#endif
+    }
+    if(hasMode(opt, "openmp-static")) {
+#ifdef NEBULA_BENCH_OPENMP
+        printRow(opt, "openmp-static", count, measure(opt, [&] {
+            // One equal slice per thread, like StaticPool
+            #pragma omp parallel for schedule(static)
             for(int i = 0; i < int(count); ++i) {
                 fn(u32(i));
             }
@@ -497,6 +530,8 @@ Options parseOptions(int argc, char** argv) {
             opt.cutoffNs = std::atof(value);
         } else if(key == "--grain-ns") {
             opt.grainNs = std::atof(value);
+        } else if(key == "--parts") {
+            opt.parts = parseCounts(value);
         } else if(key == "--modes") {
             opt.modes = parseModes(value);
         } else {
@@ -505,6 +540,55 @@ Options parseOptions(int argc, char** argv) {
         }
     }
     return opt;
+}
+
+// Light assignment of clusters [begin, end) on this thread; returns the lights found
+u64 assignLights(const std::vector<ClusterBox>& clusters, const std::vector<glm::vec4>& lights,
+    std::vector<u32>& scratch, u32 begin, u32 end) {
+    u64 found = 0;
+    for(u32 i = begin; i != end; ++i) {
+        const ClusterBox& box = clusters[i];
+        u32* indices = &scratch[size_t(i) * maxLightsPerCluster];
+        u32 n = 0;
+        for(const glm::vec4& light : lights) {
+            const glm::vec3 pos = glm::vec3(light);
+            const glm::vec3 d = pos - glm::clamp(pos, box.min, box.max);
+            if(glm::dot(d, d) <= light.w * light.w && n != maxLightsPerCluster) {
+                indices[n++] = u32(&light - lights.data());
+            }
+        }
+        found += n;
+    }
+    return found;
+}
+
+// Is the light job uneven? Times, on one thread, each depth slice and each slice of
+// an equal split into --parts threads. The slowest slice bounds the static pool.
+void runLightSlices(const Options& opt, u32 count, const std::vector<glm::vec4>& lights) {
+    const std::vector<ClusterBox> clusters = makeClusters(count);
+    std::vector<u32> scratch(size_t(count) * maxLightsPerCluster);
+    constexpr u32 tiles = 16 * 9;
+
+    const auto timeRange = [&](const char* split, u32 part, u32 begin, u32 end) {
+        u64 found = 0;
+        Options once = opt;
+        once.gapUs = 0; // Back to back: no other thread runs
+        const Stats s = measure(once, [&] { found = assignLights(clusters, lights, scratch, begin, end); });
+        std::printf("lightslices,%s,%u,%u,%u,%u,%u,%.0f,%.0f,%.0f,%.2f\n", split, part, begin, end, count,
+            opt.lights, s.median, s.p10, s.p90, double(found) / double(end - begin));
+        std::fflush(stdout);
+    };
+
+    for(u32 z = 0; z * tiles < count; ++z) {
+        timeRange("depth", z, z * tiles, std::min(count, (z + 1) * tiles));
+    }
+    for(const u32 parts : opt.parts) {
+        char split[32];
+        std::snprintf(split, sizeof(split), "static%u", parts);
+        for(u32 k = 0; k != parts; ++k) {
+            timeRange(split, k, u32(u64(count) * k / parts), u32(u64(count) * (k + 1) / parts));
+        }
+    }
 }
 
 }
@@ -533,7 +617,11 @@ int main(int argc, char** argv) {
     const std::vector<glm::vec4> lights = makeLights(opt.lights, lightRng);
     const u32 lightCount = u32(lights.size());
 
-    std::printf("workload,mode,count,gap_us,hw_threads,workers,samples,median_ns,p10_ns,p90_ns,min_ns,cpu_ns,ctx_switches\n");
+    if(opt.workload == "lightslices") {
+        std::printf("workload,split,part,begin,end,count,lights,median_ns,p10_ns,p90_ns,lights_per_cluster\n");
+    } else {
+        std::printf("workload,mode,count,gap_us,hw_threads,workers,samples,median_ns,p10_ns,p90_ns,min_ns,cpu_ns,ctx_switches\n");
+    }
     // Synthetic job: iterations of burn() per normal item, from this machine's speed
     u32 burnIterations = 0;
     if(opt.workload == "synthetic") {
@@ -551,6 +639,11 @@ int main(int argc, char** argv) {
                 results[i] = burn(iterations, float(i));
             };
             runModes(opt, count, item);
+            continue;
+        }
+
+        if(opt.workload == "lightslices") {
+            runLightSlices(opt, count, lights);
             continue;
         }
 
