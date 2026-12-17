@@ -45,12 +45,19 @@ for round in $(seq 1 $rounds); do
             continue
         fi
 
-        modes=pool
-        [ "$variant" = thunk ] && modes=sequential,pool,static,static-peritem # Plain loop and equal split, once per round
+        # Same modes in every binary: what runs before the pool can change its timing
         run "$variant" "$round" "$bench" 0 --workload empty --counts 3456 --modes pool
-        run "$variant" "$round" "$bench" 0 --workload cull --counts 187,1532,16384,262144 --modes "$modes"
+        run "$variant" "$round" "$bench" 0 --workload cull --counts 187,1532,16384,262144 --modes sequential,pool
         for lights in 32 128; do
-            run "$variant" "$round" "$bench" "$lights" --workload lights --counts 3456 --modes "$modes"
+            run "$variant" "$round" "$bench" "$lights" --workload lights --counts 3456 --modes sequential,pool
         done
+
+        # Equal-split pool, per slice and per item: its own process, after the variants
+        if [ "$variant" = thunk ]; then
+            run static "$round" "$bench" 0 --workload cull --counts 187,1532,16384,262144 --modes sequential,static,static-peritem
+            for lights in 32 128; do
+                run static "$round" "$bench" "$lights" --workload lights --counts 3456 --modes sequential,static,static-peritem
+            done
+        fi
     done
 done
