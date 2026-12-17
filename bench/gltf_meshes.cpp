@@ -47,6 +47,10 @@ bool readPositions(const tinygltf::Model& gltf, const tinygltf::Accessor& access
 std::vector<std::vector<Vertex>> loadGltfMeshes(const std::string& path) {
     tinygltf::Model gltf;
     tinygltf::TinyGLTF loader;
+    // Images embedded in a .glb still reach this callback: skip them
+    loader.SetImageLoader([](tinygltf::Image*, const int, std::string*, std::string*, int, int, const unsigned char*, int, void*) {
+        return true;
+    }, nullptr);
     std::string error;
     std::string warning;
     const bool binary = path.size() >= 4 && path.compare(path.size() - 4, 4, ".glb") == 0;
