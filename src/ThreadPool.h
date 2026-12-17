@@ -6,10 +6,27 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <functional>
+#include <version>
 #include <mutex>
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+// Benchmarks only: how workers call the user's function, instead of the thunk
+//   NEBULA_POOL_CALL_STD_FUNCTION  std::function, called once per chunk
+//   NEBULA_POOL_CALL_PER_ITEM      std::function, called once per item
+//   NEBULA_POOL_CALL_FUNCTION_REF  C++26 std::function_ref, called once per chunk
+#if defined(NEBULA_POOL_CALL_STD_FUNCTION)
+#define NEBULA_POOL_CALL_TARGET std::function<void(u32, u32)>
+#elif defined(NEBULA_POOL_CALL_PER_ITEM)
+#define NEBULA_POOL_CALL_TARGET std::function<void(u32)>
+#elif defined(NEBULA_POOL_CALL_FUNCTION_REF)
+#if !defined(__cpp_lib_function_ref)
+#error "This standard library has no std::function_ref"
+#endif
+#define NEBULA_POOL_CALL_TARGET std::function_ref<void(u32, u32) const>
+#endif
 
 // Benchmarks only: put the shared counters on their own cache lines
 #ifdef NEBULA_POOL_ALIGN_COUNTERS
@@ -57,6 +74,21 @@ class ThreadPool : NonMovable {
                 return;
             }
 
+#ifdef NEBULA_POOL_CALL_TARGET
+            // Benchmarks only: the loop over a chunk, fn inlined in it
+            const auto loop = [&fn](u32 begin, u32 end) {
+                for(u32 i = begin; i != end; ++i) {
+                    fn(i);
+                }
+            };
+#if defined(NEBULA_POOL_CALL_PER_ITEM)
+            const NEBULA_POOL_CALL_TARGET target = [&fn](u32 i) { fn(i); }; // drain() loops, one call per item
+#else
+            const NEBULA_POOL_CALL_TARGET target = loop;
+#endif
+            (void)loop;
+            run(count, grain, &target); // target lives in this frame until run() returns
+#else
             // F is a reference type when fn is a named lambda: strip it
             using Fn = std::remove_reference_t<F>;
 
@@ -69,13 +101,18 @@ class ThreadPool : NonMovable {
             };
             // Safe: run() blocks, so fn outlives the job; constness is restored in thunk
             run(count, grain, thunk, const_cast<void*>(static_cast<const void*>(&fn)));
+#endif
         }
 
     private:
         // Everything a thread needs to work on one job
         struct Job {
+#ifdef NEBULA_POOL_CALL_TARGET
+            const NEBULA_POOL_CALL_TARGET* target = nullptr; // Lives in parallelFor's frame
+#else
             void (*fn)(void*, u32, u32) = nullptr; // The thunk
             void* ctx = nullptr;                   // The user's lambda, as void*
+#endif
             u32 count = 0;                         // Number of indices to process
             u32 grain = 1;                         // Chunk size a thread takes at once
             u32 id = 0;                            // +1 per job, so stale threads can tell
@@ -85,7 +122,11 @@ class ThreadPool : NonMovable {
 
         void workerLoop();          // Each worker's body: sleep, work, repeat
         void drain(const Job& job); // Grab and process chunks until none are left
+#ifdef NEBULA_POOL_CALL_TARGET
+        void run(u32 count, u32 grain, const NEBULA_POOL_CALL_TARGET* target);
+#else
         void run(u32 count, u32 grain, void (*fn)(void*, u32, u32), void* ctx); // Start job, help, wait for items
+#endif
 
         std::mutex _mutex;               // Protects _job and _stop
         std::condition_variable _workCv; // Rung when a job starts or the pool stops

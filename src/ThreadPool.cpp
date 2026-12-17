@@ -71,7 +71,15 @@ void ThreadPool::drain(const Job& job) {
             continue;
         }
 
+#if defined(NEBULA_POOL_CALL_PER_ITEM)
+        for(u32 i = begin; i != end; ++i) {
+            (*job.target)(i);
+        }
+#elif defined(NEBULA_POOL_CALL_TARGET)
+        (*job.target)(begin, end);
+#else
         job.fn(job.ctx, begin, end);
+#endif
 
         // acq_rel makes our results visible to the caller; the last chunk wakes it
         if(_done.fetch_add(end - begin, std::memory_order_acq_rel) + (end - begin) == job.count) {
@@ -109,12 +117,20 @@ void ThreadPool::workerLoop() {
     }
 }
 
+#ifdef NEBULA_POOL_CALL_TARGET
+void ThreadPool::run(u32 count, u32 grain, const NEBULA_POOL_CALL_TARGET* target) {
+#else
 void ThreadPool::run(u32 count, u32 grain, void (*fn)(void*, u32, u32), void* ctx) {
+#endif
     Job job;
     {
         // Publish the job under the lock so workers copy it whole
         std::lock_guard lock(_mutex);
+#ifdef NEBULA_POOL_CALL_TARGET
+        job = Job{ target, count, grain, _job.id + 1 };
+#else
         job = Job{ fn, ctx, count, grain, _job.id + 1 };
+#endif
         _job = job;
         _done.store(0, std::memory_order_relaxed);
         _next.store(u64(job.id) << 32, std::memory_order_relaxed);
