@@ -4,7 +4,7 @@
 #ifndef GLTF_MESHES_H
 #define GLTF_MESHES_H
 
-#include <Vertex.h>
+#include <glm/glm.hpp>
 #include <utils.h>
 
 #include <string>
@@ -12,8 +12,8 @@
 
 namespace nebula {
 
-// Vertices of every mesh, in node order; empty on failure
-std::vector<std::vector<Vertex>> loadGltfMeshes(const std::string& path);
+// Vertex positions of every mesh, in node order; empty on failure
+std::vector<std::vector<glm::vec3>> loadGltfMeshes(const std::string& path);
 
 }
 
