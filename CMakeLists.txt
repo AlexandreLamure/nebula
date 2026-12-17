@@ -87,7 +87,7 @@ if(NEBULA_BUILD_BENCH)
 
     # bench_threadpool_aligned: same, with the pool's shared counters on their own cache lines
     foreach(bench bench_threadpool bench_threadpool_aligned)
-        add_executable(${bench} bench/bench_threadpool.cpp src/ThreadPool.cpp src/Camera.cpp src/utils.cpp)
+        add_executable(${bench} bench/bench_threadpool.cpp bench/gltf_meshes.cpp src/ThreadPool.cpp src/Camera.cpp src/utils.cpp)
         target_link_libraries(${bench} Threads::Threads)
         target_compile_options(${bench} PRIVATE ${COMPILE_OPTIONS})
         # Let NEBULA_POOL_WORKERS, _SPIN_US and _GRAIN tune the pool, for the sweeps
@@ -116,7 +116,7 @@ if(NEBULA_BUILD_BENCH)
             endif()
         endif()
         set(bench bench_threadpool_${suffix})
-        add_executable(${bench} bench/bench_threadpool.cpp src/ThreadPool.cpp src/Camera.cpp src/utils.cpp)
+        add_executable(${bench} bench/bench_threadpool.cpp bench/gltf_meshes.cpp src/ThreadPool.cpp src/Camera.cpp src/utils.cpp)
         target_link_libraries(${bench} Threads::Threads)
         target_compile_options(${bench} PRIVATE ${COMPILE_OPTIONS})
         target_compile_definitions(${bench} PRIVATE NEBULA_POOL_TUNING_FROM_ENV ${define})
