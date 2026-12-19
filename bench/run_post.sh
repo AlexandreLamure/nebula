@@ -20,6 +20,8 @@
 #   cut50-costN     the same, plain loop below 50 us of estimated work
 #   spin50          default with workers polling 50 us before sleeping
 # Every call runs back to back (gap 0) and after a 1 ms busy gap.
+# NS_PER_TEST and NS_PER_VERTEX set the cost estimates of the cost and cut50 contenders
+# (defaults: 1.3 and 1.4 ns, measured on the i9); measure them with --modes sequential.
 set -euo pipefail
 
 bin="$1"
@@ -27,6 +29,7 @@ first="$2"
 scene="$3"
 out="$4"
 rounds="${5:-1}"
+costArgs=(--ns-per-test "${NS_PER_TEST:-1.3}" --ns-per-vertex "${NS_PER_VERTEX:-1.4}")
 mkdir -p "$out"
 
 ext=""
@@ -79,8 +82,8 @@ for round in $(seq 1 "$rounds"); do
             run "$round" "$job" openmp "$b" "$gap" --modes openmp --grain 64
             run "$round" "$job" openmp-passive "$b" "$gap" OMP_WAIT_POLICY=passive --modes openmp --grain 64
             for c in 1000 5000; do
-                run "$round" "$job" "cost$c" "$b" "$gap" NEBULA_POOL_GRAIN=min --modes pool --grain-ns "$c"
-                run "$round" "$job" "cut50-cost$c" "$b" "$gap" NEBULA_POOL_GRAIN=min --modes pool --grain-ns "$c" --cutoff-ns 50000
+                run "$round" "$job" "cost$c" "$b" "$gap" NEBULA_POOL_GRAIN=min --modes pool --grain-ns "$c" "${costArgs[@]}"
+                run "$round" "$job" "cut50-cost$c" "$b" "$gap" NEBULA_POOL_GRAIN=min --modes pool --grain-ns "$c" --cutoff-ns 50000 "${costArgs[@]}"
             done
             run "$round" "$job" spin50 "$b" "$gap" NEBULA_POOL_SPIN_US=50 --modes pool --grain 64
         done
