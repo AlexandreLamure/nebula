@@ -2,11 +2,10 @@
 # The sliced light job with more and more lights: from which job size does each pool help?
 # Usage: bench/run_lightcounts.sh <build dir with the bench binaries> <output dir> [rounds] [chunk size]
 # 3,456 clusters with slice lists, back to back, chunks of N clusters (16 by default).
-# lightcounts_sliced_gap0.csv used 8.
 # Contenders (variant column):
 #   sequential   plain loop, the reference of every speedup
-#   chunksN      the first pool: wakes every worker, waits for each (static-chunks)
-#   poolN        today's pool
+#   chunksN      "chunks, wake all": wakes every worker, waits for each (static-chunks)
+#   poolN        "chunks, smart wake/wait items": nebula's pool
 #   openmpN      schedule(dynamic, N)
 # Each one runs in its own process. The order is shuffled every round (seed = round).
 set -euo pipefail

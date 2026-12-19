@@ -1,4 +1,0 @@
-1532 meshes, 2989161 vertices: min 4, median 238, max 87770; largest 1% hold 25%
-equal split on 32 threads: at most 6.49x (biggest slice 15% of the vertices)
-equal split on 4 threads: at most 2.60x (biggest slice 39% of the vertices)
-sum of radii 4256.3

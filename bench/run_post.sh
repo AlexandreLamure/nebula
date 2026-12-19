@@ -11,11 +11,11 @@
 #   sequential, static (equal split), static-peritem (same, std::function per item)
 #   first           the pool before experiment 2 (wakes every worker, waits for each), minGrain 32;
 #                   compare it with grain32. Not built by CMake: pass - to skip it
-#   default         today's pool, minGrain 64
+#   default         "chunks, smart wake/wait items": nebula's pool, minGrain 64
 #   grainN          chunks of exactly N items (NEBULA_POOL_GRAIN)
 #   alignedN        the same with _next and _done on their own cache lines
 #   stdfn, peritem  std::function per chunk / per item instead of the thunk
-#   typical, openmp, openmp-passive
+#   openmp, openmp-passive
 #   costN           chunks of ~N ns of estimated work, no 4-chunks-per-thread floor
 #   cut50-costN     the same, plain loop below 50 us of estimated work
 #   spin50          default with workers polling 50 us before sleeping
@@ -78,7 +78,6 @@ for round in $(seq 1 "$rounds"); do
             done
             run "$round" "$job" stdfn "$bin/bench_threadpool_stdfn$ext" "$gap" --modes pool --grain 64
             run "$round" "$job" peritem "$bin/bench_threadpool_peritem$ext" "$gap" --modes pool --grain 64
-            run "$round" "$job" typical "$b" "$gap" --modes typical --grain 64
             run "$round" "$job" openmp "$b" "$gap" --modes openmp --grain 64
             run "$round" "$job" openmp-passive "$b" "$gap" OMP_WAIT_POLICY=passive --modes openmp --grain 64
             for c in 1000 5000; do

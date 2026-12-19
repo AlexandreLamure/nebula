@@ -6,13 +6,12 @@
 # Steps (variant column):
 #   sequential      plain loop, the reference of every speedup
 #   baseline        equal split, std::function per item, wakes and waits for all workers
-#   chunksN         baseline plus chunks of N clusters from a shared counter (chapters 1 and 1.5)
-#   poolN-peritem   today's pool, chunks of N, std::function per item:
+#   chunksN         "chunks, wake all": baseline plus chunks of N clusters from a shared counter (chapters 1 and 1.5)
+#   poolN-peritem   "chunks, smart wake/wait items" (src/ThreadPool), std::function per item:
 #                   only the wake and wait change from chunksN (chapter 2)
 #   poolN-stdfn     the same, std::function called once per chunk
-#   poolN           the same, thunk called once per chunk: today's pool as it ships
+#   poolN           the same, thunk called once per chunk: nebula's pool as it ships
 #   openmpN         schedule(dynamic, N)
-#   typicalN        std::function task queue with futures, chunks of N
 # N is the chunk size argument, 16 by default. chapters_v1 and chapters_v2 used 8.
 # Each step runs in its own process. The order is shuffled every round (seed = round),
 # so slow drifts of the machine do not always hit the same step.
@@ -48,7 +47,6 @@ run() {
         pool*-peritem) args=(--modes pool); grain="$chunk"; exe="bench_threadpool_peritem" ;;
         pool*)         args=(--modes pool); grain="$chunk" ;;
         openmp*)       args=(--modes openmp --grain "$chunk" --exact-grain 1) ;;
-        typical*)      args=(--modes typical --grain "$chunk" --exact-grain 1) ;;
     esac
     local row
     # shellcheck disable=SC2046
@@ -62,7 +60,7 @@ run() {
 }
 
 steps="${STEPS:-sequential baseline chunks1 chunks2 chunks4 chunks8 chunks16 chunks32 chunks64 chunks128
-    pool$chunk-peritem pool$chunk-stdfn pool$chunk openmp$chunk typical$chunk}"
+    pool$chunk-peritem pool$chunk-stdfn pool$chunk openmp$chunk}"
 
 for round in $(seq 1 "$rounds"); do
     for job in lights-sliced lights-bunched; do
