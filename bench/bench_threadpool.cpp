@@ -88,6 +88,11 @@ struct Options {
     double cutoffNs = 0.0;       // If set, jobs with less work than this run as a plain loop
     std::vector<u32> parts = { 4, 32 }; // lightslices: thread counts of the equal splits to time
     std::string gltf;            // meshes: the scene to load
+    bool sliceLists = false;     // lights: one light list per depth slice first, clusters test only their slice's list
+    float lightDepthMin = 0.5f;  // lights: depth range the lights are placed in
+    float lightDepthMax = 120.0f;
+    double nsPerTest = 1.3;      // lights: the caller's cost estimate per light test, for --grain-ns and --cutoff-ns
+    double nsPerVertex = 1.4;    // meshes: the caller's cost estimate per vertex, for --grain-ns and --cutoff-ns
 };
 
 struct Stats {
@@ -165,20 +170,31 @@ constexpr float aspect = 16.0f / 9.0f;
 constexpr float clusterNear = 0.1f;
 constexpr float clusterFar = 1000.0f;
 
+constexpr u32 tilesX = 16;
+constexpr u32 tilesY = 9;
+
+// Depth slices for count clusters
+u32 sliceCount(u32 count) {
+    return (count + tilesX * tilesY - 1) / (tilesX * tilesY);
+}
+
+// Near depth of slice z: exponential, from clusterNear to clusterFar
+float sliceDepth(u32 z, u32 slices) {
+    return clusterNear * std::pow(clusterFar / clusterNear, float(z) / float(slices));
+}
+
 // Clusters as in clustered forward shading: 16x9 screen tiles times exponential depth slices.
 // count is split into as many slices as needed.
 std::vector<ClusterBox> makeClusters(u32 count) {
-    constexpr u32 tilesX = 16;
-    constexpr u32 tilesY = 9;
-    const u32 slices = (count + tilesX * tilesY - 1) / (tilesX * tilesY);
+    const u32 slices = sliceCount(count);
 
     std::vector<ClusterBox> clusters(count);
     for(u32 i = 0; i != count; ++i) {
         const u32 x = i % tilesX;
         const u32 y = (i / tilesX) % tilesY;
         const u32 z = i / (tilesX * tilesY);
-        const float d0 = clusterNear * std::pow(clusterFar / clusterNear, float(z) / float(slices));
-        const float d1 = clusterNear * std::pow(clusterFar / clusterNear, float(z + 1) / float(slices));
+        const float d0 = sliceDepth(z, slices);
+        const float d1 = sliceDepth(z + 1, slices);
 
         // Tile edges in NDC, scaled to view-space slopes
         const float x0 = (2.0f * float(x) / tilesX - 1.0f) * tanHalfFovY * aspect;
@@ -196,9 +212,9 @@ std::vector<ClusterBox> makeClusters(u32 count) {
 }
 
 // Point lights inside the view frustum: xyz = view-space position, w = radius
-std::vector<glm::vec4> makeLights(u32 count, std::mt19937& rng) {
+std::vector<glm::vec4> makeLights(u32 count, std::mt19937& rng, float depthMin, float depthMax) {
     std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
-    std::uniform_real_distribution<float> depth(0.5f, 120.0f);
+    std::uniform_real_distribution<float> depth(depthMin, depthMax);
     std::uniform_real_distribution<float> radius(1.0f, 8.0f);
 
     std::vector<glm::vec4> lights(count);
@@ -534,6 +550,17 @@ Options parseOptions(int argc, char** argv) {
             opt.cutoffNs = std::atof(value);
         } else if(key == "--grain-ns") {
             opt.grainNs = std::atof(value);
+        } else if(key == "--slice-lists") {
+            opt.sliceLists = std::atoi(value) != 0;
+        } else if(key == "--ns-per-test") {
+            opt.nsPerTest = std::atof(value);
+        } else if(key == "--ns-per-vertex") {
+            opt.nsPerVertex = std::atof(value);
+        } else if(key == "--light-depth") {
+            if(std::sscanf(value, "%f,%f", &opt.lightDepthMin, &opt.lightDepthMax) != 2) {
+                std::fprintf(stderr, "--light-depth takes min,max\n");
+                std::exit(1);
+            }
         } else if(key == "--gltf") {
             opt.gltf = value;
         } else if(key == "--parts") {
@@ -608,7 +635,10 @@ void runMeshes(const Options& opt) {
         }
         spheres[i] = Sphere(center, radius * 1.001f); // Small safety margin
     };
-    runModes(opt, count, sphere);
+    Options estimated = opt;
+    estimated.shape = "even";
+    estimated.costNs = opt.nsPerVertex * double(total) / double(count);
+    runModes(estimated, count, sphere);
 
     // Also keeps the compiler from dropping the work
     float sum = 0.0f;
@@ -690,7 +720,7 @@ int main(int argc, char** argv) {
 
     // Same lights for every cluster count, from their own seed
     std::mt19937 lightRng(7);
-    const std::vector<glm::vec4> lights = makeLights(opt.lights, lightRng);
+    const std::vector<glm::vec4> lights = makeLights(opt.lights, lightRng, opt.lightDepthMin, opt.lightDepthMax);
     const u32 lightCount = u32(lights.size());
 
     if(opt.workload == "lightslices") {
@@ -749,7 +779,94 @@ int main(int argc, char** argv) {
                 lightCounts[i] = n;
             };
 
-            runModes(opt, count, assign);
+            // --slice-lists: lights whose depth range reaches each slice, built before the parallelFor
+            const u32 slices = sliceCount(count);
+            std::vector<std::vector<u32>> sliceLights(slices);
+            const auto buildSliceLists = [&] {
+                for(u32 z = 0; z != slices; ++z) {
+                    const float d0 = sliceDepth(z, slices);
+                    const float d1 = sliceDepth(z + 1, slices);
+                    std::vector<u32>& list = sliceLights[z];
+                    list.clear();
+                    for(u32 l = 0; l != lightCount; ++l) {
+                        const float depth = -lights[l].z; // View looks down -Z
+                        if(depth - lights[l].w <= d1 && depth + lights[l].w >= d0) {
+                            list.push_back(l);
+                        }
+                    }
+                }
+            };
+            // Same body, testing only the lights of the cluster's slice
+            const auto assignSliced = [&](u32 i) {
+                const ClusterBox& box = clusters[i];
+                const std::vector<u32>& candidates = sliceLights[i / (tilesX * tilesY)];
+                u32* indices = &lightScratch[size_t(i) * maxLightsPerCluster];
+                u32 n = 0;
+                for(const u32 l : candidates) {
+                    const glm::vec3 pos = glm::vec3(lights[l]);
+                    const float radius = lights[l].w;
+                    const glm::vec3 d = pos - glm::clamp(pos, box.min, box.max);
+                    if(glm::dot(d, d) <= radius * radius && n != maxLightsPerCluster) {
+                        indices[n++] = l;
+                    }
+                }
+                lightCounts[i] = n;
+            };
+
+            if(opt.sliceLists) {
+                Options once = opt;
+                once.gapUs = 0;
+                const Stats build = measure(once, buildSliceLists);
+
+                // Same lists as the full test, or the pre-filter is wrong
+                std::vector<u32> full(count);
+                for(u32 i = 0; i != count; ++i) {
+                    assign(i);
+                    full[i] = lightCounts[i];
+                }
+                u64 tests = 0;
+                std::vector<u64> cost(count); // Light tests per cluster: its cost
+                for(u32 i = 0; i != count; ++i) {
+                    assignSliced(i);
+                    if(lightCounts[i] != full[i]) {
+                        std::fprintf(stderr, "cluster %u: %u lights with slice lists, %u without\n", i, lightCounts[i], full[i]);
+                        std::exit(1);
+                    }
+                    cost[i] = sliceLights[i / (tilesX * tilesY)].size();
+                    tests += cost[i];
+                }
+                std::fprintf(stderr, "slice lists: built in %.1f us on one thread; %llu light tests instead of %llu (%.1f%%)\n",
+                    build.median / 1e3, (unsigned long long)tests, (unsigned long long)u64(count) * lightCount,
+                    100.0 * double(tests) / (double(count) * lightCount));
+                std::fprintf(stderr, "lights per slice:");
+                for(const std::vector<u32>& list : sliceLights) {
+                    std::fprintf(stderr, " %zu", list.size());
+                }
+                std::fprintf(stderr, "\n");
+                // Equal split's limit if a cluster costs its light tests (same slices as StaticPool)
+                for(const u32 threads : { ThreadPool::instance().workerCount() + 1, 4u }) {
+                    u64 slowest = 0;
+                    for(u32 k = 0; k != threads; ++k) {
+                        u64 slice = 0;
+                        for(u32 i = u32(u64(count) * k / threads); i != u32(u64(count) * (k + 1) / threads); ++i) {
+                            slice += cost[i];
+                        }
+                        slowest = std::max(slowest, slice);
+                    }
+                    std::fprintf(stderr, "equal split on %u threads: at most %.2fx (biggest slice %.0f%% of the tests)\n",
+                        threads, double(tests) / double(std::max<u64>(slowest, 1)), 100.0 * double(slowest) / double(std::max<u64>(tests, 1)));
+                }
+                // --grain-ns and --cutoff-ns: the caller estimates a cluster's cost from its light tests
+                Options estimated = opt;
+                estimated.shape = "even";
+                estimated.costNs = opt.nsPerTest * double(tests) / double(count);
+                runModes(estimated, count, assignSliced);
+            } else {
+                Options estimated = opt;
+                estimated.shape = "even";
+                estimated.costNs = opt.nsPerTest * double(lightCount);
+                runModes(estimated, count, assign);
+            }
 
             // Also keeps the compiler from dropping the work
             u64 total = 0;
