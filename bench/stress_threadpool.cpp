@@ -1,12 +1,17 @@
 // Checks that parallelFor runs every index exactly once, over many back-to-back jobs.
+// Pass static-chunks as second argument to check StaticPool's chunks instead.
 // Run it after any change to the pool's synchronization, also under ThreadSanitizer.
+
+#include "static_pool.h"
 
 #include <ThreadPool.h>
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -14,6 +19,11 @@ using namespace nebula;
 
 int main(int argc, char** argv) {
     const u32 jobs = argc > 1 ? u32(std::atoi(argv[1])) : 200000;
+
+    std::unique_ptr<StaticPool> staticPool; // Same workers as the pool
+    if(argc > 2 && std::string(argv[2]) == "static-chunks") {
+        staticPool = std::make_unique<StaticPool>(ThreadPool::instance().workerCount());
+    }
 
     std::mt19937 rng(1);
     std::uniform_int_distribution<u32> countDist(1, 5000);
@@ -36,7 +46,11 @@ int main(int argc, char** argv) {
         const auto fn = [&](u32 i) {
             hits[i].fetch_add(1, std::memory_order_relaxed);
         };
-        parallelFor(count, fn, grain);
+        if(staticPool) {
+            staticPool->parallelForChunksPerItem(count, grain, fn);
+        } else {
+            parallelFor(count, fn, grain);
+        }
 
         for(u32 i = 0; i != count; ++i) {
             if(hits[i].load(std::memory_order_relaxed) != 1) {

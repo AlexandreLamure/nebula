@@ -4,6 +4,7 @@
 // --workload meshes: StaticMesh's bounding sphere, one item per mesh of a glTF file (--gltf).
 // --modes picks the contenders: sequential, pool (nebula's), static (one equal slice per thread),
 // static-peritem (same, fn called through a std::function per item),
+// static-chunks (static-peritem plus chunks of exactly --grain items from a shared counter),
 // typical (std::function queue with futures), openmp and openmp-static. Run OpenMP in its own process: its threads spin after each loop.
 // Set NEBULA_POOL_WORKERS to change the pool's worker count (default: hw threads - 1),
 // and NEBULA_POOL_SPIN_US to make idle workers poll that long before sleeping.
@@ -81,6 +82,7 @@ struct Options {
     u32 budgetMs = 1500; // Stop sampling after this, once minSamples is reached
     u32 lights = 128;    // Point lights tested by each cluster in the "lights" workload
     u32 grain = 32;      // parallelFor's minGrain; 32 gives the same chunks as the first pool
+    bool exactGrain = false; // typical and openmp: chunks of exactly --grain items, no 4-chunks-per-thread floor
     std::vector<std::string> modes = { "sequential", "pool" }; // Contenders to time
     double costNs = 1000.0;      // Synthetic job: cost of a normal item
     std::string shape = "even";  // Synthetic job: "even", or "front" (first 2% of items cost 50x)
@@ -388,7 +390,11 @@ bool hasMode(const Options& opt, const char* mode) {
 }
 
 // Same chunk size as ThreadPool::parallelFor, so every contender gets the same chunks
-u32 chunkGrain(u32 count, u32 minGrain) {
+u32 chunkGrain(const Options& opt, u32 count) {
+    const u32 minGrain = opt.grain;
+    if(opt.exactGrain) {
+        return std::max(minGrain, 1u); // Like NEBULA_POOL_GRAIN for the pool
+    }
     const u32 threads = ThreadPool::instance().workerCount() + 1;
     return std::max(std::max(minGrain, 1u), (count + threads * 4 - 1) / (threads * 4));
 }
@@ -456,13 +462,17 @@ void runModes(const Options& opt, u32 count, const F& fn) {
         const std::function<void(u32)> each = fn;
         printRow(opt, "static-peritem", count, measure(opt, [&] { staticPool().parallelForPerItem(count, each); }));
     }
+    if(hasMode(opt, "static-chunks")) {
+        const std::function<void(u32)> each = fn;
+        printRow(opt, "static-chunks", count, measure(opt, [&] { staticPool().parallelForChunksPerItem(count, opt.grain, each); }));
+    }
     if(hasMode(opt, "typical")) {
-        const u32 grain = chunkGrain(count, opt.grain);
+        const u32 grain = chunkGrain(opt, count);
         printRow(opt, "typical", count, measure(opt, [&] { typicalParallelFor(typicalPool(), count, grain, fn); }));
     }
     if(hasMode(opt, "openmp")) {
 #ifdef NEBULA_BENCH_OPENMP
-        const int grain = int(chunkGrain(count, opt.grain));
+        const int grain = int(chunkGrain(opt, count));
         // OMP_WAIT_POLICY=passive makes idle threads sleep at once instead of spinning
         const char* policy = std::getenv("OMP_WAIT_POLICY");
         const bool passive = policy && (std::strcmp(policy, "passive") == 0 || std::strcmp(policy, "PASSIVE") == 0);
@@ -542,6 +552,8 @@ Options parseOptions(int argc, char** argv) {
             opt.gapBusy = std::atoi(value) != 0;
         } else if(key == "--grain") {
             opt.grain = u32(std::atoi(value));
+        } else if(key == "--exact-grain") {
+            opt.exactGrain = std::atoi(value) != 0;
         } else if(key == "--cost-ns") {
             opt.costNs = std::atof(value);
         } else if(key == "--shape") {

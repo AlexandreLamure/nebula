@@ -1,11 +1,14 @@
 // The simplest pool: every thread gets one equal slice of the items.
 // No shared counter, no chunks. Used as a baseline by bench_threadpool.
+// parallelForChunksPerItem changes one thing: threads share chunks instead of slices.
 
 #ifndef STATIC_POOL_H
 #define STATIC_POOL_H
 
 #include <utils.h>
 
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -46,6 +49,11 @@ class StaticPool : NonMovable {
             start(Job{ &callEach, &fn, count });
         }
 
+        // Same as parallelForPerItem, but threads take chunks of grain items from a shared counter
+        void parallelForChunksPerItem(u32 count, u32 grain, const std::function<void(u32)>& fn) {
+            start(Job{ &callEach, &fn, count, std::max(grain, 1u) });
+        }
+
     private:
         using RangeFn = void (*)(const void* fn, u32 begin, u32 end);
 
@@ -70,23 +78,45 @@ class StaticPool : NonMovable {
             RangeFn callRange = nullptr;
             const void* fn = nullptr;
             u32 count = 0;
+            u32 grain = 0; // Chunk size, 0 = one equal slice per thread
         };
 
-        // Publishes the job, runs slice 0, waits for every worker
+        // Publishes the job, does the caller's part, waits for every worker
         void start(const Job& newJob) {
             {
                 std::lock_guard lock(_mutex);
                 _job = newJob;
                 ++_jobId;
                 _busy = u32(_workers.size());
+                _next.store(0, std::memory_order_relaxed); // Safe: no worker is still on the last job
             }
-            _workCv.notify_all(); // Every thread owns a slice: wake them all
+            _workCv.notify_all(); // Wake every worker
 
-            runSlice(_job, 0); // The caller does its own slice
+            runPart(newJob, 0); // The caller works too
 
-            // Wait for every worker: nobody else can do its slice
+            // Wait for every worker, even one that found no chunk left
             std::unique_lock lock(_mutex);
             _doneCv.wait(lock, [this] { return _busy == 0; });
+        }
+
+        // A thread's share of the job: its slice, or chunks until none are left
+        void runPart(const Job& job, u32 slice) {
+            if(job.grain == 0) {
+                runSlice(job, slice);
+            } else {
+                drain(job);
+            }
+        }
+
+        // Takes chunks from the shared counter until none are left
+        void drain(const Job& job) {
+            for(;;) {
+                const u32 begin = _next.fetch_add(job.grain, std::memory_order_relaxed);
+                if(begin >= job.count) {
+                    return;
+                }
+                job.callRange(job.fn, begin, std::min(job.count - begin, job.grain) + begin);
+            }
         }
 
         // Slice k of n: items [count * k / n, count * (k + 1) / n)
@@ -110,7 +140,7 @@ class StaticPool : NonMovable {
                     job = _job;
                 }
 
-                runSlice(job, slice);
+                runPart(job, slice);
 
                 std::lock_guard lock(_mutex);
                 if(--_busy == 0) {
@@ -127,6 +157,7 @@ class StaticPool : NonMovable {
         u64 _jobId = 0;                  // +1 per job, so a worker runs each job once
         u32 _busy = 0;                   // Workers still on the current job
         bool _stop = false;
+        std::atomic<u32> _next{0};       // First item no thread has taken yet (chunks only)
         std::vector<std::thread> _workers;
 };
 
