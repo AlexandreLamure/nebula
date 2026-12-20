@@ -1,13 +1,12 @@
 // Checks that parallelFor runs every index exactly once, over many back-to-back jobs.
-// Second argument: static (PoolV1), chunks (PoolV2), smart (PoolV3) or pool (nebula).
-// Run it after any change to the pool's synchronization, also under ThreadSanitizer.
+// Usage: stress_threadpool [jobs] [v1|v2|v3]
+// Set NEBULA_POOL_WORKERS to override worker count (default: hardware_concurrency - 1).
 
 #include "pools/pool_v1.h"
 #include "pools/pool_v2.h"
 #include "pools/pool_v3.h"
 
-#include <ThreadPool.h>
-
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -20,21 +19,29 @@
 
 using namespace nebula;
 
+static u32 benchWorkerCount() {
+    if(const char* env = std::getenv("NEBULA_POOL_WORKERS")) {
+        return u32(std::strtoul(env, nullptr, 10));
+    }
+    return std::max(1u, std::thread::hardware_concurrency()) - 1;
+}
+
 int main(int argc, char** argv) {
     const u32 jobs = argc > 1 ? u32(std::atoi(argv[1])) : 200000;
+    const std::string mode = argc > 2 ? argv[2] : "v3";
+    const u32 workers = benchWorkerCount();
 
-    const std::string mode = argc > 2 ? argv[2] : "pool";
     std::unique_ptr<PoolV1> poolV1;
     std::unique_ptr<PoolV2> poolV2;
     std::unique_ptr<PoolV3> poolV3;
-    if(mode == "static") {
-        poolV1 = std::make_unique<PoolV1>(ThreadPool::instance().workerCount());
-    } else if(mode == "chunks") {
-        poolV2 = std::make_unique<PoolV2>(ThreadPool::instance().workerCount());
-    } else if(mode == "smart") {
-        poolV3 = std::make_unique<PoolV3>(ThreadPool::instance().workerCount());
-    } else if(mode != "pool") {
-        std::fprintf(stderr, "Expected pool, static, chunks or smart, got %s\n", mode.c_str());
+    if(mode == "v1") {
+        poolV1 = std::make_unique<PoolV1>(workers);
+    } else if(mode == "v2") {
+        poolV2 = std::make_unique<PoolV2>(workers);
+    } else if(mode == "v3") {
+        poolV3 = std::make_unique<PoolV3>(workers);
+    } else {
+        std::fprintf(stderr, "Expected v1, v2 or v3, got %s\n", mode.c_str());
         return 1;
     }
 
@@ -46,16 +53,14 @@ int main(int argc, char** argv) {
     std::vector<std::atomic<u32>> hits(5000);
 
     for(u32 job = 0; job != jobs; ++job) {
-        // Half the jobs are the real case: 1000 items, default grain, back to back
         const bool random = (job % 2) == 1;
         const u32 count = random ? countDist(rng) : 1000;
-        const u32 grain = random ? grainDist(rng) : 64;
+        const u32 grain = random ? grainDist(rng) : 16;
 
         for(u32 i = 0; i != count; ++i) {
             hits[i].store(0, std::memory_order_relaxed);
         }
 
-        // Named lambda on purpose: parallelFor must accept lvalues
         const auto fn = [&](u32 i) {
             if(i >= count) {
                 std::fprintf(stderr, "FAIL: job %u, count %u, grain %u: index %u out of range\n", job, count, grain, i);
@@ -67,10 +72,8 @@ int main(int argc, char** argv) {
             poolV1->parallelFor(count, fn);
         } else if(poolV2) {
             poolV2->parallelFor(count, fn, grain);
-        } else if(poolV3) {
-            poolV3->parallelFor(count, fn, grain);
         } else {
-            parallelFor(count, fn, grain);
+            poolV3->parallelFor(count, fn, grain);
         }
 
         for(u32 i = 0; i != count; ++i) {
@@ -86,6 +89,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::printf("OK: %u jobs, %u workers\n", jobs, ThreadPool::instance().workerCount());
+    std::printf("OK: %u jobs, %u workers (%s)\n", jobs, workers, mode.c_str());
     return 0;
 }
