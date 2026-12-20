@@ -1,4 +1,4 @@
-// Chapter 1: the caller and workers claim chunks instead of fixed slices.
+// Chapter 1: the caller and workers claim chunks instead of fixed ranges.
 
 #ifndef POOL_V2_H
 #define POOL_V2_H

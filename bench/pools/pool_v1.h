@@ -1,4 +1,4 @@
-// Benchmark baseline: one equal slice per thread, including the caller.
+// Benchmark baseline: one equal range per thread, including the caller.
 
 #ifndef POOL_V1_H
 #define POOL_V1_H
@@ -15,7 +15,7 @@ namespace nebula {
 class PoolV1 : NonMovable {
 
     public:
-        // The caller takes slice 0.
+        // The caller takes the first range.
         explicit PoolV1(u32 workers) : _threads(workers + 1), _start(_threads), _done(_threads) {
             for(u32 i = 0; i != workers; ++i) {
                 _workers.emplace_back([this, i] { workerLoop(i + 1); });
@@ -36,27 +36,27 @@ class PoolV1 : NonMovable {
             _count = count;
 
             _start.arrive_and_wait(); // Publish the job.
-            runSlice(0);
-            _done.arrive_and_wait(); // Wait for every slice.
+            runRange(0);
+            _done.arrive_and_wait(); // Wait for every range.
         }
 
     private:
-        void runSlice(u32 slice) const {
-            const u32 begin = u32(u64(_count) * slice / _threads);
-            const u32 end = u32(u64(_count) * (slice + 1) / _threads);
+        void runRange(u32 threadIndex) const {
+            const u32 begin = u32(u64(_count) * threadIndex / _threads);
+            const u32 end = u32(u64(_count) * (threadIndex + 1) / _threads);
             const auto& fn = *_fn;
             for(u32 i = begin; i != end; ++i) {
                 fn(i);
             }
         }
 
-        void workerLoop(u32 slice) {
+        void workerLoop(u32 threadIndex) {
             for(;;) {
                 _start.arrive_and_wait();
                 if(!_fn) {
                     return;
                 }
-                runSlice(slice);
+                runRange(threadIndex);
                 _done.arrive_and_wait();
             }
         }

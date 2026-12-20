@@ -2,7 +2,7 @@
 // Prints one CSV row per (workload, mode, count) on stdout.
 // --workload synthetic: items of a set cost (--cost-ns), all equal or front-heavy (--shape).
 // --workload meshes: StaticMesh's bounding sphere, one item per mesh of a glTF file (--gltf).
-// --modes picks the contenders: sequential, pool (nebula's), static (equal slices, std::function per item),
+// --modes picks the contenders: sequential, pool (nebula's), static (equal ranges, std::function per item),
 // chunks (same callback and barriers, shared chunks of --grain items), openmp and openmp-static.
 // Run OpenMP in its own process: its threads spin after each loop.
 // Set NEBULA_POOL_WORKERS to change the pool's worker count (default: hw threads - 1),
@@ -71,7 +71,7 @@ struct BenchObject {
 
 struct Options {
     std::string workload = "cull"; // "cull", "lights" (cluster light assignment), "synthetic", "empty", "wake"
-                                   // or "lightslices" (one thread: cost of each depth slice and of each static slice)
+                                   // or "lightslices" (one thread: cost of each depth slice and of each fixed range)
                                    // or "meshes" (bounding sphere per mesh of --gltf)
     std::vector<u32> counts = { 16, 32, 64, 128, 187, 256, 512, 1024, 1532, 2048, 4096, 8192, 16384, 65536, 262144, 1048576 };
     u32 gapUs = 1000;    // Sleep before each timed call, like the rest of a frame
@@ -479,7 +479,7 @@ void runModes(const Options& opt, u32 count, const F& fn) {
     if(hasMode(opt, "openmp-static")) {
 #ifdef NEBULA_BENCH_OPENMP
         printRow(opt, "openmp-static", count, measure(opt, [&] {
-            // One equal slice per thread, like PoolV1
+            // One equal range per thread, like PoolV1
             #pragma omp parallel for schedule(static)
             for(int i = 0; i < int(count); ++i) {
                 fn(u32(i));
@@ -608,15 +608,15 @@ void runMeshes(const Options& opt) {
         }
     }
     for(const u32 threads : threadCounts) {
-        u64 slowest = 0; // Same slices as PoolV1
+        u64 slowest = 0; // Same ranges as PoolV1
         for(u32 k = 0; k != threads; ++k) {
-            u64 slice = 0;
+            u64 rangeVertices = 0;
             for(u32 i = u32(u64(count) * k / threads); i != u32(u64(count) * (k + 1) / threads); ++i) {
-                slice += sizes[i];
+                rangeVertices += sizes[i];
             }
-            slowest = std::max(slowest, slice);
+            slowest = std::max(slowest, rangeVertices);
         }
-        std::fprintf(stderr, "equal split on %u threads: at most %.2fx (biggest slice %.0f%% of the vertices)\n",
+        std::fprintf(stderr, "equal split on %u threads: at most %.2fx (heaviest range %.0f%% of the vertices)\n",
             threads, double(total) / double(slowest), 100.0 * double(slowest) / double(total));
     }
 
@@ -669,8 +669,8 @@ u64 assignLights(const std::vector<ClusterBox>& clusters, const std::vector<glm:
     return found;
 }
 
-// Is the light job uneven? Times, on one thread, each depth slice and each slice of
-// an equal split into --parts threads. The slowest slice bounds the static pool.
+// Is the light job uneven? Times, on one thread, each depth slice and each fixed
+// range in an equal split across --parts threads. The slowest range bounds the static pool.
 void runLightSlices(const Options& opt, u32 count, const std::vector<glm::vec4>& lights) {
     const std::vector<ClusterBox> clusters = makeClusters(count);
     std::vector<u32> scratch(size_t(count) * maxLightsPerCluster);
@@ -844,17 +844,17 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, " %zu", list.size());
                 }
                 std::fprintf(stderr, "\n");
-                // Equal split's limit if a cluster costs its light tests (same slices as PoolV1)
+                // Equal split's limit if a cluster costs its light tests (same ranges as PoolV1)
                 for(const u32 threads : { ThreadPool::instance().workerCount() + 1, 4u }) {
                     u64 slowest = 0;
                     for(u32 k = 0; k != threads; ++k) {
-                        u64 slice = 0;
+                        u64 rangeTests = 0;
                         for(u32 i = u32(u64(count) * k / threads); i != u32(u64(count) * (k + 1) / threads); ++i) {
-                            slice += cost[i];
+                            rangeTests += cost[i];
                         }
-                        slowest = std::max(slowest, slice);
+                        slowest = std::max(slowest, rangeTests);
                     }
-                    std::fprintf(stderr, "equal split on %u threads: at most %.2fx (biggest slice %.0f%% of the tests)\n",
+                    std::fprintf(stderr, "equal split on %u threads: at most %.2fx (heaviest range %.0f%% of the tests)\n",
                         threads, double(tests) / double(std::max<u64>(slowest, 1)), 100.0 * double(slowest) / double(std::max<u64>(tests, 1)));
                 }
                 // --grain-ns and --cutoff-ns: the caller estimates a cluster's cost from its light tests
