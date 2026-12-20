@@ -1,7 +1,7 @@
 // Chapter 1: the caller and workers claim chunks instead of fixed slices.
 
-#ifndef OPTIMIZED_POOL_H
-#define OPTIMIZED_POOL_H
+#ifndef POOL_V2_H
+#define POOL_V2_H
 
 #include <utils.h>
 
@@ -18,16 +18,16 @@
 
 namespace nebula {
 
-class OptimizedPool : NonMovable {
+class PoolV2 : NonMovable {
 
     public:
-        explicit OptimizedPool(u32 workers) : _start(workers + 1), _done(workers + 1) {
+        explicit PoolV2(u32 workers) : _start(workers + 1), _done(workers + 1) {
             for(u32 i = 0; i != workers; ++i) {
                 _workers.emplace_back([this] { workerLoop(); });
             }
         }
 
-        ~OptimizedPool() {
+        ~PoolV2() {
             _fn = nullptr;
             _start.arrive_and_wait();
             for(std::thread& worker : _workers) {
@@ -85,4 +85,4 @@ class OptimizedPool : NonMovable {
 
 }
 
-#endif // OPTIMIZED_POOL_H
+#endif // POOL_V2_H

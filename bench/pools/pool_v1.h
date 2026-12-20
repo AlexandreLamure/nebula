@@ -1,7 +1,7 @@
 // Benchmark baseline: one equal slice per thread, including the caller.
 
-#ifndef BASE_POOL_H
-#define BASE_POOL_H
+#ifndef POOL_V1_H
+#define POOL_V1_H
 
 #include <utils.h>
 
@@ -12,17 +12,17 @@
 
 namespace nebula {
 
-class BasePool : NonMovable {
+class PoolV1 : NonMovable {
 
     public:
         // The caller takes slice 0.
-        explicit BasePool(u32 workers) : _threads(workers + 1), _start(_threads), _done(_threads) {
+        explicit PoolV1(u32 workers) : _threads(workers + 1), _start(_threads), _done(_threads) {
             for(u32 i = 0; i != workers; ++i) {
                 _workers.emplace_back([this, i] { workerLoop(i + 1); });
             }
         }
 
-        ~BasePool() {
+        ~PoolV1() {
             _fn = nullptr; // Release workers from the start barrier to exit.
             _start.arrive_and_wait();
             for(std::thread& worker : _workers) {
@@ -72,4 +72,4 @@ class BasePool : NonMovable {
 
 }
 
-#endif // BASE_POOL_H
+#endif // POOL_V1_H

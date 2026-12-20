@@ -9,8 +9,8 @@
 // and NEBULA_POOL_SPIN_US to make idle workers poll that long before sleeping.
 
 #include "gltf_meshes.h"
-#include "base_pool.h"
-#include "optimized_pool.h"
+#include "pools/pool_v1.h"
+#include "pools/pool_v2.h"
 
 #include <Camera.h>
 #include <ThreadPool.h>
@@ -452,11 +452,11 @@ void runModes(const Options& opt, u32 count, const F& fn) {
     if(hasMode(opt, "static") || hasMode(opt, "static-peritem")) {
         const char* mode = hasMode(opt, "static") ? "static" : "static-peritem";
         const std::function<void(u32)> each = fn;
-        printRow(opt, mode, count, measure(opt, [&] { benchPool<BasePool>().parallelFor(count, each); }));
+        printRow(opt, mode, count, measure(opt, [&] { benchPool<PoolV1>().parallelFor(count, each); }));
     }
     if(hasMode(opt, "chunks")) {
         const std::function<void(u32)> each = fn;
-        printRow(opt, "chunks", count, measure(opt, [&] { benchPool<OptimizedPool>().parallelFor(count, each, opt.chunkSize); }));
+        printRow(opt, "chunks", count, measure(opt, [&] { benchPool<PoolV2>().parallelFor(count, each, opt.chunkSize); }));
     }
     if(hasMode(opt, "openmp")) {
 #ifdef NEBULA_BENCH_OPENMP
@@ -479,7 +479,7 @@ void runModes(const Options& opt, u32 count, const F& fn) {
     if(hasMode(opt, "openmp-static")) {
 #ifdef NEBULA_BENCH_OPENMP
         printRow(opt, "openmp-static", count, measure(opt, [&] {
-            // One equal slice per thread, like BasePool
+            // One equal slice per thread, like PoolV1
             #pragma omp parallel for schedule(static)
             for(int i = 0; i < int(count); ++i) {
                 fn(u32(i));
@@ -608,7 +608,7 @@ void runMeshes(const Options& opt) {
         }
     }
     for(const u32 threads : threadCounts) {
-        u64 slowest = 0; // Same slices as BasePool
+        u64 slowest = 0; // Same slices as PoolV1
         for(u32 k = 0; k != threads; ++k) {
             u64 slice = 0;
             for(u32 i = u32(u64(count) * k / threads); i != u32(u64(count) * (k + 1) / threads); ++i) {
@@ -844,7 +844,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, " %zu", list.size());
                 }
                 std::fprintf(stderr, "\n");
-                // Equal split's limit if a cluster costs its light tests (same slices as BasePool)
+                // Equal split's limit if a cluster costs its light tests (same slices as PoolV1)
                 for(const u32 threads : { ThreadPool::instance().workerCount() + 1, 4u }) {
                     u64 slowest = 0;
                     for(u32 k = 0; k != threads; ++k) {

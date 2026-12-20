@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compare the equal-split baseline, OptimizedPool, nebula's pool and OpenMP.
+# Compare PoolV1, PoolV2, nebula's pool and OpenMP.
 # Usage: bench/run_chapters.sh <build dir with the bench binaries> <output dir> [rounds] [chunk size]
 # Set STEPS to a list of variants to run only those.
 # Jobs, back to back: lights-sliced and lights-bunched, as in run_post.sh.

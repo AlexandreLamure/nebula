@@ -1,9 +1,9 @@
 // Checks that parallelFor runs every index exactly once, over many back-to-back jobs.
-// Pass static for BasePool or chunks for OptimizedPool as the second argument.
+// Pass static for PoolV1 or chunks for PoolV2 as the second argument.
 // Run it after any change to the pool's synchronization, also under ThreadSanitizer.
 
-#include "base_pool.h"
-#include "optimized_pool.h"
+#include "pools/pool_v1.h"
+#include "pools/pool_v2.h"
 
 #include <ThreadPool.h>
 
@@ -23,12 +23,12 @@ int main(int argc, char** argv) {
     const u32 jobs = argc > 1 ? u32(std::atoi(argv[1])) : 200000;
 
     const std::string mode = argc > 2 ? argv[2] : "pool";
-    std::unique_ptr<BasePool> basePool;
-    std::unique_ptr<OptimizedPool> optimizedPool;
+    std::unique_ptr<PoolV1> poolV1;
+    std::unique_ptr<PoolV2> poolV2;
     if(mode == "static") {
-        basePool = std::make_unique<BasePool>(ThreadPool::instance().workerCount());
+        poolV1 = std::make_unique<PoolV1>(ThreadPool::instance().workerCount());
     } else if(mode == "chunks") {
-        optimizedPool = std::make_unique<OptimizedPool>(ThreadPool::instance().workerCount());
+        poolV2 = std::make_unique<PoolV2>(ThreadPool::instance().workerCount());
     } else if(mode != "pool") {
         std::fprintf(stderr, "Expected pool, static or chunks, got %s\n", mode.c_str());
         return 1;
@@ -59,10 +59,10 @@ int main(int argc, char** argv) {
             }
             hits[i].fetch_add(1, std::memory_order_relaxed);
         };
-        if(basePool) {
-            basePool->parallelFor(count, fn);
-        } else if(optimizedPool) {
-            optimizedPool->parallelFor(count, fn, grain);
+        if(poolV1) {
+            poolV1->parallelFor(count, fn);
+        } else if(poolV2) {
+            poolV2->parallelFor(count, fn, grain);
         } else {
             parallelFor(count, fn, grain);
         }
