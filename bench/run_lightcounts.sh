@@ -4,7 +4,7 @@
 # 3,456 clusters with slice lists, back to back, chunks of N clusters (16 by default).
 # Contenders (variant column):
 #   sequential   plain loop, the reference of every speedup
-#   chunksN      "chunks, wake all": wakes every worker, waits for each (static-chunks)
+#   baseline     equal split across all threads, including the caller
 #   poolN        "chunks, smart wake/wait items": nebula's pool
 #   openmpN      schedule(dynamic, N)
 # Each one runs in its own process. The order is shuffled every round (seed = round).
@@ -27,7 +27,7 @@ run() {
     local round="$1" lights="$2" variant="$3" grain="" args=()
     case "$variant" in
         sequential) args=(--modes sequential) ;;
-        chunks*)    args=(--modes static-chunks --grain "$chunk") ;;
+        baseline)   args=(--modes static) ;;
         pool*)      args=(--modes pool); grain="$chunk" ;;
         openmp*)    args=(--modes openmp --grain "$chunk" --exact-grain 1) ;;
     esac
@@ -43,7 +43,7 @@ run() {
 
 for round in $(seq 1 "$rounds"); do
     for lights in 16 32 64 128 256 512 1024 2048; do
-        for variant in $(printf '%s\n' sequential "chunks$chunk" "pool$chunk" "openmp$chunk" \
+        for variant in $(printf '%s\n' sequential baseline "pool$chunk" "openmp$chunk" \
             | awk -v seed="$round$lights" 'BEGIN { srand(seed) } { print rand(), $0 }' | sort -n | cut -d' ' -f2); do
             run "$round" "$lights" "$variant"
         done

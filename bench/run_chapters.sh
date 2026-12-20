@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
-# The post's chapters, each changing one thing from the step before.
+# Compare the equal-split baseline, nebula's pool and OpenMP.
 # Usage: bench/run_chapters.sh <build dir with the bench binaries> <output dir> [rounds] [chunk size]
 # Set STEPS to a list of variants to run only those.
 # Jobs, back to back: lights-sliced and lights-bunched, as in run_post.sh.
 # Steps (variant column):
 #   sequential      plain loop, the reference of every speedup
 #   baseline        equal split, std::function per item, wakes and waits for all workers
-#   chunksN         "chunks, wake all": baseline plus chunks of N clusters from a shared counter (chapters 1 and 1.5)
-#   poolN-peritem   "chunks, smart wake/wait items" (src/ThreadPool), std::function per item:
-#                   only the wake and wait change from chunksN (chapter 2)
+#   poolN-peritem   nebula's pool, std::function per item
 #   poolN-stdfn     the same, std::function called once per chunk
 #   poolN           the same, thunk called once per chunk: nebula's pool as it ships
 #   openmpN         schedule(dynamic, N)
@@ -42,11 +40,11 @@ run() {
     case "$variant" in
         sequential)    args=(--modes sequential) ;;
         baseline)      args=(--modes static-peritem) ;;
-        chunks*)       args=(--modes static-chunks --grain "${variant#chunks}") ;;
         pool*-stdfn)   args=(--modes pool); grain="$chunk"; exe="bench_threadpool_stdfn" ;;
         pool*-peritem) args=(--modes pool); grain="$chunk"; exe="bench_threadpool_peritem" ;;
         pool*)         args=(--modes pool); grain="$chunk" ;;
         openmp*)       args=(--modes openmp --grain "$chunk" --exact-grain 1) ;;
+        *)             echo "Unknown step: $variant" >&2; exit 1 ;;
     esac
     local row
     # shellcheck disable=SC2046
@@ -59,8 +57,7 @@ run() {
     echo "$round,$job,$variant,$row" >> "$file"
 }
 
-steps="${STEPS:-sequential baseline chunks1 chunks2 chunks4 chunks8 chunks16 chunks32 chunks64 chunks128
-    pool$chunk-peritem pool$chunk-stdfn pool$chunk openmp$chunk}"
+steps="${STEPS:-sequential baseline pool$chunk-peritem pool$chunk-stdfn pool$chunk openmp$chunk}"
 
 for round in $(seq 1 "$rounds"); do
     for job in lights-sliced lights-bunched; do

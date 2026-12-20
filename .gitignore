@@ -9,3 +9,4 @@ launch.json
 
 /bench/results/**/*.svg
 /bench/results/**/*.png
+/bench/plot_summary.py

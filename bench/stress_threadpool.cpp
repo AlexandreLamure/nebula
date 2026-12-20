@@ -1,11 +1,12 @@
 // Checks that parallelFor runs every index exactly once, over many back-to-back jobs.
-// Pass static or static-chunks as second argument to check BasePool instead.
+// Pass static as the second argument to check BasePool instead.
 // Run it after any change to the pool's synchronization, also under ThreadSanitizer.
 
 #include "base_pool.h"
 
 #include <ThreadPool.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -22,8 +23,11 @@ int main(int argc, char** argv) {
 
     const std::string mode = argc > 2 ? argv[2] : "pool";
     std::unique_ptr<BasePool> basePool;
-    if(mode == "static" || mode == "static-chunks") {
+    if(mode == "static") {
         basePool = std::make_unique<BasePool>(ThreadPool::instance().workerCount());
+    } else if(mode != "pool") {
+        std::fprintf(stderr, "Expected pool or static, got %s\n", mode.c_str());
+        return 1;
     }
 
     std::mt19937 rng(1);
@@ -47,12 +51,10 @@ int main(int argc, char** argv) {
         const auto fn = [&](u32 i) {
             hits[i].fetch_add(1, std::memory_order_relaxed);
         };
-        if(!basePool) {
-            parallelFor(count, fn, grain);
-        } else if(mode == "static") {
+        if(basePool) {
             basePool->parallelFor(count, fn);
         } else {
-            basePool->parallelForChunksPerItem(count, grain, fn);
+            parallelFor(count, fn, grain);
         }
 
         for(u32 i = 0; i != count; ++i) {
