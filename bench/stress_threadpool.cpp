@@ -1,8 +1,9 @@
 // Checks that parallelFor runs every index exactly once, over many back-to-back jobs.
-// Pass static as the second argument to check BasePool instead.
+// Pass static for BasePool or chunks for OptimizedPool as the second argument.
 // Run it after any change to the pool's synchronization, also under ThreadSanitizer.
 
 #include "base_pool.h"
+#include "optimized_pool.h"
 
 #include <ThreadPool.h>
 
@@ -23,15 +24,18 @@ int main(int argc, char** argv) {
 
     const std::string mode = argc > 2 ? argv[2] : "pool";
     std::unique_ptr<BasePool> basePool;
+    std::unique_ptr<OptimizedPool> optimizedPool;
     if(mode == "static") {
         basePool = std::make_unique<BasePool>(ThreadPool::instance().workerCount());
+    } else if(mode == "chunks") {
+        optimizedPool = std::make_unique<OptimizedPool>(ThreadPool::instance().workerCount());
     } else if(mode != "pool") {
-        std::fprintf(stderr, "Expected pool or static, got %s\n", mode.c_str());
+        std::fprintf(stderr, "Expected pool, static or chunks, got %s\n", mode.c_str());
         return 1;
     }
 
     std::mt19937 rng(1);
-    std::uniform_int_distribution<u32> countDist(1, 5000);
+    std::uniform_int_distribution<u32> countDist(0, 5000);
     std::uniform_int_distribution<u32> grainDist(1, 256);
     std::uniform_int_distribution<u32> pauseDist(0, 99);
 
@@ -49,10 +53,16 @@ int main(int argc, char** argv) {
 
         // Named lambda on purpose: parallelFor must accept lvalues
         const auto fn = [&](u32 i) {
+            if(i >= count) {
+                std::fprintf(stderr, "FAIL: job %u, count %u, grain %u: index %u out of range\n", job, count, grain, i);
+                std::abort();
+            }
             hits[i].fetch_add(1, std::memory_order_relaxed);
         };
         if(basePool) {
             basePool->parallelFor(count, fn);
+        } else if(optimizedPool) {
+            optimizedPool->parallelFor(count, fn, grain);
         } else {
             parallelFor(count, fn, grain);
         }

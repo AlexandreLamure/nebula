@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Compare the equal-split baseline, nebula's pool and OpenMP.
+# Compare the equal-split baseline, OptimizedPool, nebula's pool and OpenMP.
 # Usage: bench/run_chapters.sh <build dir with the bench binaries> <output dir> [rounds] [chunk size]
 # Set STEPS to a list of variants to run only those.
 # Jobs, back to back: lights-sliced and lights-bunched, as in run_post.sh.
 # Steps (variant column):
 #   sequential      plain loop, the reference of every speedup
 #   baseline        equal split, std::function per item, wakes and waits for all workers
+#   chunksN         chapter 1: same barriers and callback, shared chunks of N items
 #   poolN-peritem   nebula's pool, std::function per item
 #   poolN-stdfn     the same, std::function called once per chunk
 #   poolN           the same, thunk called once per chunk: nebula's pool as it ships
@@ -40,6 +41,7 @@ run() {
     case "$variant" in
         sequential)    args=(--modes sequential) ;;
         baseline)      args=(--modes static-peritem) ;;
+        chunks[0-9]*)  args=(--modes chunks --grain "${variant#chunks}") ;;
         pool*-stdfn)   args=(--modes pool); grain="$chunk"; exe="bench_threadpool_stdfn" ;;
         pool*-peritem) args=(--modes pool); grain="$chunk"; exe="bench_threadpool_peritem" ;;
         pool*)         args=(--modes pool); grain="$chunk" ;;
@@ -57,7 +59,7 @@ run() {
     echo "$round,$job,$variant,$row" >> "$file"
 }
 
-steps="${STEPS:-sequential baseline pool$chunk-peritem pool$chunk-stdfn pool$chunk openmp$chunk}"
+steps="${STEPS:-sequential baseline chunks$chunk pool$chunk-peritem pool$chunk-stdfn pool$chunk openmp$chunk}"
 
 for round in $(seq 1 "$rounds"); do
     for job in lights-sliced lights-bunched; do
