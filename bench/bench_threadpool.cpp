@@ -2,9 +2,8 @@
 // Prints one CSV row per (workload, mode, count) on stdout.
 // --workload synthetic: items of a set cost (--cost-ns), all equal or front-heavy (--shape).
 // --workload meshes: StaticMesh's bounding sphere, one item per mesh of a glTF file (--gltf).
-// --modes picks the contenders: sequential, pool (nebula's), static (one equal slice per thread),
-// static-peritem (same, fn called through a std::function per item),
-// static-chunks (static-peritem plus chunks of exactly --grain items from a shared counter),
+// --modes picks the contenders: sequential, pool (nebula's), static (equal slices, std::function per item),
+// static-chunks (same callback, chunks of exactly --grain items from a shared counter),
 // openmp and openmp-static. Run OpenMP in its own process: its threads spin after each loop.
 // Set NEBULA_POOL_WORKERS to change the pool's worker count (default: hw threads - 1),
 // and NEBULA_POOL_SPIN_US to make idle workers poll that long before sleeping.
@@ -447,12 +446,11 @@ void runModes(const Options& opt, u32 count, const F& fn) {
             }
         }));
     }
-    if(hasMode(opt, "static")) {
-        printRow(opt, "static", count, measure(opt, [&] { basePool().parallelFor(count, fn); }));
-    }
-    if(hasMode(opt, "static-peritem")) {
+    // Keep static-peritem as an alias for existing benchmark scripts.
+    if(hasMode(opt, "static") || hasMode(opt, "static-peritem")) {
+        const char* mode = hasMode(opt, "static") ? "static" : "static-peritem";
         const std::function<void(u32)> each = fn;
-        printRow(opt, "static-peritem", count, measure(opt, [&] { basePool().parallelForPerItem(count, each); }));
+        printRow(opt, mode, count, measure(opt, [&] { basePool().parallelFor(count, each); }));
     }
     if(hasMode(opt, "static-chunks")) {
         const std::function<void(u32)> each = fn;

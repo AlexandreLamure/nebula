@@ -8,7 +8,7 @@
 #   lights-short    32 lights with slice lists: a ~14 us job
 #   meshes          bounding sphere of each mesh of the scene: uneven, few heavy items
 # Contenders (variant column):
-#   sequential, static (equal split), static-peritem (same, std::function per item)
+#   sequential, static (equal split, std::function per item)
 #   first           the pool before experiment 2 (wakes every worker, waits for each), minGrain 32;
 #                   compare it with grain32. Not built by CMake: pass - to skip it
 #   default         "chunks, smart wake/wait items": nebula's pool, minGrain 64
@@ -67,7 +67,7 @@ for round in $(seq 1 "$rounds"); do
     for job in lights-all lights-sliced lights-bunched lights-short meshes; do
         for gap in 0 1000; do
             b="$bin/bench_threadpool$ext"
-            run "$round" "$job" base "$b" "$gap" --modes sequential,static,static-peritem
+            run "$round" "$job" base "$b" "$gap" --modes sequential,static
             [ "$first" = "-" ] || run "$round" "$job" first "$first" "$gap" --modes pool
             run "$round" "$job" default "$b" "$gap" --modes pool --grain 64
             for g in 1 2 4 8 16 32 64 128; do
