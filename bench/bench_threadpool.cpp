@@ -3,7 +3,8 @@
 // --workload synthetic: items of a set cost (--cost-ns), all equal or front-heavy (--shape).
 // --workload meshes: StaticMesh's bounding sphere, one item per mesh of a glTF file (--gltf).
 // --modes picks the contenders: sequential, pool (nebula's), static (equal ranges, std::function per item),
-// chunks (same callback and barriers, shared chunks of --grain items), openmp and openmp-static.
+// chunks (same callback and barriers, shared chunks of --grain items),
+// smart (same chunks, selective wake-up and item completion), openmp and openmp-static.
 // Run OpenMP in its own process: its threads spin after each loop.
 // Set NEBULA_POOL_WORKERS to change the pool's worker count (default: hw threads - 1),
 // and NEBULA_POOL_SPIN_US to make idle workers poll that long before sleeping.
@@ -11,6 +12,7 @@
 #include "gltf_meshes.h"
 #include "pools/pool_v1.h"
 #include "pools/pool_v2.h"
+#include "pools/pool_v3.h"
 
 #include <Camera.h>
 #include <ThreadPool.h>
@@ -81,7 +83,7 @@ struct Options {
     u32 budgetMs = 1500; // Stop sampling after this, once minSamples is reached
     u32 lights = 128;    // Point lights tested by each cluster in the "lights" workload
     u32 grain = 32;      // parallelFor's minGrain; --exact-grain and NEBULA_POOL_GRAIN force exact chunks
-    u32 chunkSize = NEBULA_OPT_CHUNK_SIZE; // Chapter 1: --grain overrides the build default
+    u32 chunkSize = NEBULA_OPT_CHUNK_SIZE; // V2 and V3: --grain overrides the build default
     bool exactGrain = false; // openmp: chunks of exactly --grain items, no 4-chunks-per-thread floor
     std::vector<std::string> modes = { "sequential", "pool" }; // Contenders to time
     double costNs = 1000.0;      // Synthetic job: cost of a normal item
@@ -457,6 +459,10 @@ void runModes(const Options& opt, u32 count, const F& fn) {
     if(hasMode(opt, "chunks")) {
         const std::function<void(u32)> each = fn;
         printRow(opt, "chunks", count, measure(opt, [&] { benchPool<PoolV2>().parallelFor(count, each, opt.chunkSize); }));
+    }
+    if(hasMode(opt, "smart")) {
+        const std::function<void(u32)> each = fn;
+        printRow(opt, "smart", count, measure(opt, [&] { benchPool<PoolV3>().parallelFor(count, each, opt.chunkSize); }));
     }
     if(hasMode(opt, "openmp")) {
 #ifdef NEBULA_BENCH_OPENMP

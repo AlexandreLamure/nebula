@@ -1,9 +1,10 @@
 // Checks that parallelFor runs every index exactly once, over many back-to-back jobs.
-// Pass static for PoolV1 or chunks for PoolV2 as the second argument.
+// Second argument: static (PoolV1), chunks (PoolV2), smart (PoolV3) or pool (nebula).
 // Run it after any change to the pool's synchronization, also under ThreadSanitizer.
 
 #include "pools/pool_v1.h"
 #include "pools/pool_v2.h"
+#include "pools/pool_v3.h"
 
 #include <ThreadPool.h>
 
@@ -25,12 +26,15 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 2 ? argv[2] : "pool";
     std::unique_ptr<PoolV1> poolV1;
     std::unique_ptr<PoolV2> poolV2;
+    std::unique_ptr<PoolV3> poolV3;
     if(mode == "static") {
         poolV1 = std::make_unique<PoolV1>(ThreadPool::instance().workerCount());
     } else if(mode == "chunks") {
         poolV2 = std::make_unique<PoolV2>(ThreadPool::instance().workerCount());
+    } else if(mode == "smart") {
+        poolV3 = std::make_unique<PoolV3>(ThreadPool::instance().workerCount());
     } else if(mode != "pool") {
-        std::fprintf(stderr, "Expected pool, static or chunks, got %s\n", mode.c_str());
+        std::fprintf(stderr, "Expected pool, static, chunks or smart, got %s\n", mode.c_str());
         return 1;
     }
 
@@ -63,6 +67,8 @@ int main(int argc, char** argv) {
             poolV1->parallelFor(count, fn);
         } else if(poolV2) {
             poolV2->parallelFor(count, fn, grain);
+        } else if(poolV3) {
+            poolV3->parallelFor(count, fn, grain);
         } else {
             parallelFor(count, fn, grain);
         }
