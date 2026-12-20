@@ -10,7 +10,7 @@
 // and NEBULA_POOL_SPIN_US to make idle workers poll that long before sleeping.
 
 #include "gltf_meshes.h"
-#include "static_pool.h"
+#include "base_pool.h"
 
 #include <Camera.h>
 #include <ThreadPool.h>
@@ -399,9 +399,9 @@ u32 chunkGrain(const Options& opt, u32 count) {
 }
 
 // Built on first use only, so its threads do not exist in other runs
-StaticPool& staticPool() {
+BasePool& basePool() {
     // Same workers as the pool; the caller takes slice 0
-    static StaticPool pool(ThreadPool::instance().workerCount());
+    static BasePool pool(ThreadPool::instance().workerCount());
     return pool;
 }
 
@@ -448,15 +448,15 @@ void runModes(const Options& opt, u32 count, const F& fn) {
         }));
     }
     if(hasMode(opt, "static")) {
-        printRow(opt, "static", count, measure(opt, [&] { staticPool().parallelFor(count, fn); }));
+        printRow(opt, "static", count, measure(opt, [&] { basePool().parallelFor(count, fn); }));
     }
     if(hasMode(opt, "static-peritem")) {
         const std::function<void(u32)> each = fn;
-        printRow(opt, "static-peritem", count, measure(opt, [&] { staticPool().parallelForPerItem(count, each); }));
+        printRow(opt, "static-peritem", count, measure(opt, [&] { basePool().parallelForPerItem(count, each); }));
     }
     if(hasMode(opt, "static-chunks")) {
         const std::function<void(u32)> each = fn;
-        printRow(opt, "static-chunks", count, measure(opt, [&] { staticPool().parallelForChunksPerItem(count, opt.grain, each); }));
+        printRow(opt, "static-chunks", count, measure(opt, [&] { basePool().parallelForChunksPerItem(count, opt.grain, each); }));
     }
     if(hasMode(opt, "openmp")) {
 #ifdef NEBULA_BENCH_OPENMP
@@ -479,7 +479,7 @@ void runModes(const Options& opt, u32 count, const F& fn) {
     if(hasMode(opt, "openmp-static")) {
 #ifdef NEBULA_BENCH_OPENMP
         printRow(opt, "openmp-static", count, measure(opt, [&] {
-            // One equal slice per thread, like StaticPool
+            // One equal slice per thread, like BasePool
             #pragma omp parallel for schedule(static)
             for(int i = 0; i < int(count); ++i) {
                 fn(u32(i));
@@ -607,7 +607,7 @@ void runMeshes(const Options& opt) {
         }
     }
     for(const u32 threads : threadCounts) {
-        u64 slowest = 0; // Same slices as StaticPool
+        u64 slowest = 0; // Same slices as BasePool
         for(u32 k = 0; k != threads; ++k) {
             u64 slice = 0;
             for(u32 i = u32(u64(count) * k / threads); i != u32(u64(count) * (k + 1) / threads); ++i) {
@@ -843,7 +843,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, " %zu", list.size());
                 }
                 std::fprintf(stderr, "\n");
-                // Equal split's limit if a cluster costs its light tests (same slices as StaticPool)
+                // Equal split's limit if a cluster costs its light tests (same slices as BasePool)
                 for(const u32 threads : { ThreadPool::instance().workerCount() + 1, 4u }) {
                     u64 slowest = 0;
                     for(u32 k = 0; k != threads; ++k) {

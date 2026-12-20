@@ -6,3 +6,6 @@ launch.json
 !/data/DamagedHelmet.glb
 !/data/IndoorEnvironment.jpg
 !/data/pretoria_gardens.jpg
+
+/bench/results/**/*.svg
+/bench/results/**/*.png

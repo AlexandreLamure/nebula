@@ -2,8 +2,8 @@
 // No shared counter, no chunks. Used as a baseline by bench_threadpool.
 // parallelForChunksPerItem changes one thing: threads share chunks instead of slices.
 
-#ifndef STATIC_POOL_H
-#define STATIC_POOL_H
+#ifndef BASE_POOL_H
+#define BASE_POOL_H
 
 #include <utils.h>
 
@@ -17,17 +17,17 @@
 
 namespace nebula {
 
-class StaticPool : NonMovable {
+class BasePool : NonMovable {
 
     public:
         // workers threads plus the caller, which takes slice 0
-        explicit StaticPool(u32 workers) : _threads(workers + 1) {
+        explicit BasePool(u32 workers) : _threads(workers + 1) {
             for(u32 i = 0; i != workers; ++i) {
                 _workers.emplace_back([this, i] { workerLoop(i + 1); });
             }
         }
 
-        ~StaticPool() {
+        ~BasePool() {
             {
                 std::lock_guard lock(_mutex);
                 _stop = true;
@@ -163,4 +163,4 @@ class StaticPool : NonMovable {
 
 }
 
-#endif // STATIC_POOL_H
+#endif // BASE_POOL_H
