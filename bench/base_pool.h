@@ -16,7 +16,7 @@ class BasePool : NonMovable {
 
     public:
         // The caller takes slice 0.
-        explicit BasePool(u32 workers) : _threads(workers + 1), _barrier(_threads) {
+        explicit BasePool(u32 workers) : _threads(workers + 1), _start(_threads), _done(_threads) {
             for(u32 i = 0; i != workers; ++i) {
                 _workers.emplace_back([this, i] { workerLoop(i + 1); });
             }
@@ -24,7 +24,7 @@ class BasePool : NonMovable {
 
         ~BasePool() {
             _fn = nullptr; // Release workers from the start barrier to exit.
-            _barrier.arrive_and_wait();
+            _start.arrive_and_wait();
             for(std::thread& worker : _workers) {
                 worker.join();
             }
@@ -35,9 +35,9 @@ class BasePool : NonMovable {
             _fn = &fn;
             _count = count;
 
-            _barrier.arrive_and_wait(); // Publish the job.
+            _start.arrive_and_wait(); // Publish the job.
             runSlice(0);
-            _barrier.arrive_and_wait(); // Wait for every slice.
+            _done.arrive_and_wait(); // Wait for every slice.
         }
 
     private:
@@ -52,17 +52,18 @@ class BasePool : NonMovable {
 
         void workerLoop(u32 slice) {
             for(;;) {
-                _barrier.arrive_and_wait();
+                _start.arrive_and_wait();
                 if(!_fn) {
                     return;
                 }
                 runSlice(slice);
-                _barrier.arrive_and_wait();
+                _done.arrive_and_wait();
             }
         }
 
         const u32 _threads; // Workers plus the caller
-        std::barrier<> _barrier;
+        std::barrier<> _start;
+        std::barrier<> _done;
         // One caller at a time; these stay valid until every worker finishes.
         const std::function<void(u32)>* _fn = nullptr;
         u32 _count = 0;
