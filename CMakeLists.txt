@@ -85,7 +85,7 @@ if(NEBULA_BUILD_BENCH)
     # OpenMP is a contender in the benchmark only, never in nebula
     find_package(OpenMP)
 
-    add_executable(bench_threadpool bench/bench_threadpool.cpp src/Camera.cpp src/utils.cpp)
+    add_executable(bench_threadpool bench/bench_threadpool.cpp src/utils.cpp)
     target_link_libraries(bench_threadpool Threads::Threads)
     target_compile_options(bench_threadpool PRIVATE ${COMPILE_OPTIONS})
     if(OpenMP_CXX_FOUND)

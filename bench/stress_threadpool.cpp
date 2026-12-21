@@ -1,10 +1,14 @@
 // Checks that parallelFor runs every index exactly once, over many back-to-back jobs.
-// Usage: stress_threadpool [jobs] [v1|v2|v3]
+// Usage: stress_threadpool [jobs] [v1|v2|v3|v5|v6|v7|v8]
 // Set NEBULA_POOL_WORKERS to override worker count (default: hardware_concurrency - 1).
 
 #include "pools/pool_v1.h"
 #include "pools/pool_v2.h"
 #include "pools/pool_v3.h"
+#include "pools/pool_v5.h"
+#include "pools/pool_v6.h"
+#include "pools/pool_v7.h"
+#include "pools/pool_v8.h"
 
 #include <algorithm>
 #include <atomic>
@@ -28,20 +32,32 @@ static u32 benchWorkerCount() {
 
 int main(int argc, char** argv) {
     const u32 jobs = argc > 1 ? u32(std::atoi(argv[1])) : 200000;
-    const std::string mode = argc > 2 ? argv[2] : "v3";
+    const std::string mode = argc > 2 ? argv[2] : "v8";
     const u32 workers = benchWorkerCount();
 
     std::unique_ptr<PoolV1> poolV1;
     std::unique_ptr<PoolV2> poolV2;
     std::unique_ptr<PoolV3> poolV3;
+    std::unique_ptr<PoolV5> poolV5;
+    std::unique_ptr<PoolV6> poolV6;
+    std::unique_ptr<PoolV7> poolV7;
+    std::unique_ptr<PoolV8> poolV8;
     if(mode == "v1") {
         poolV1 = std::make_unique<PoolV1>(workers);
     } else if(mode == "v2") {
         poolV2 = std::make_unique<PoolV2>(workers);
     } else if(mode == "v3") {
         poolV3 = std::make_unique<PoolV3>(workers);
+    } else if(mode == "v5") {
+        poolV5 = std::make_unique<PoolV5>(workers);
+    } else if(mode == "v6") {
+        poolV6 = std::make_unique<PoolV6>(workers);
+    } else if(mode == "v7") {
+        poolV7 = std::make_unique<PoolV7>(workers);
+    } else if(mode == "v8") {
+        poolV8 = std::make_unique<PoolV8>(workers);
     } else {
-        std::fprintf(stderr, "Expected v1, v2 or v3, got %s\n", mode.c_str());
+        std::fprintf(stderr, "Expected v1, v2, v3, v5, v6, v7 or v8, got %s\n", mode.c_str());
         return 1;
     }
 
@@ -68,12 +84,21 @@ int main(int argc, char** argv) {
             }
             hits[i].fetch_add(1, std::memory_order_relaxed);
         };
+        const double itemCostNs = (job % 3 == 0) ? 5.0 : double(1000.0 / double(grain));
         if(poolV1) {
             poolV1->parallelFor(count, fn);
         } else if(poolV2) {
             poolV2->parallelFor(count, fn, grain);
-        } else {
+        } else if(poolV3) {
             poolV3->parallelFor(count, fn, grain);
+        } else if(poolV5) {
+            poolV5->parallelFor(count, fn, itemCostNs);
+        } else if(poolV6) {
+            poolV6->parallelFor(count, fn, itemCostNs);
+        } else if(poolV7) {
+            poolV7->parallelFor(count, fn, itemCostNs);
+        } else {
+            poolV8->parallelFor(count, fn, itemCostNs);
         }
 
         for(u32 i = 0; i != count; ++i) {

@@ -1,22 +1,20 @@
-// Benchmarks PoolV1, PoolV2, PoolV3, sequential, and OpenMP on the workloads from our blog post:
+// Benchmarks PoolV1..V3, PoolV5..V8, sequential, and OpenMP on the workloads from our blog post:
 //   lights     Clustered forward shading with depth-slice light lists (--lights, --light-depth).
-//   cull       Contiguous SoA frustum culling against Nebula's 5-plane Frustum.
-//   particles  Contiguous SoA CPU particle update (gravity, drag, integration).
 //   synthetic  Compute-bound FP math (--cost-ns, --shape even|front).
 //
-// Contenders (--modes): sequential, v1 (PoolV1), v2 (PoolV2), v3 (PoolV3), openmp.
+// Contenders (--modes): sequential, v1, v2, v3, v5, v6, v7, v8, openmp.
 // Set NEBULA_POOL_WORKERS to override worker count (default: hardware_concurrency - 1).
 // Set OMP_WAIT_POLICY=passive or active when timing openmp.
 
 #include "pools/pool_v1.h"
 #include "pools/pool_v2.h"
 #include "pools/pool_v3.h"
-
-#include <Camera.h>
-#include <geometry.h>
+#include "pools/pool_v5.h"
+#include "pools/pool_v6.h"
+#include "pools/pool_v7.h"
+#include "pools/pool_v8.h"
 
 #include <glm/glm.hpp>
-#include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -169,7 +167,7 @@ Pool& benchPool() {
 }
 
 template<typename F>
-void runModes(const Options& opt, u32 count, const F& fn) {
+void runModes(const Options& opt, u32 count, double itemCostNs, const F& fn) {
     if(hasMode(opt, "sequential")) {
         printRow(opt, "sequential", count, measure(opt, [&] {
             for(u32 i = 0; i != count; ++i) {
@@ -188,6 +186,19 @@ void runModes(const Options& opt, u32 count, const F& fn) {
     if(hasMode(opt, "v3")) {
         const std::function<void(u32)> each = fn;
         printRow(opt, "v3", count, measure(opt, [&] { benchPool<PoolV3>().parallelFor(count, each, opt.grain); }));
+    }
+    if(hasMode(opt, "v5")) {
+        const std::function<void(u32)> each = fn;
+        printRow(opt, "v5", count, measure(opt, [&] { benchPool<PoolV5>().parallelFor(count, each, itemCostNs); }));
+    }
+    if(hasMode(opt, "v6")) {
+        printRow(opt, "v6", count, measure(opt, [&] { benchPool<PoolV6>().parallelFor(count, fn, itemCostNs); }));
+    }
+    if(hasMode(opt, "v7")) {
+        printRow(opt, "v7", count, measure(opt, [&] { benchPool<PoolV7>().parallelFor(count, fn, itemCostNs); }));
+    }
+    if(hasMode(opt, "v8")) {
+        printRow(opt, "v8", count, measure(opt, [&] { benchPool<PoolV8>().parallelFor(count, fn, itemCostNs); }));
     }
     if(hasMode(opt, "openmp")) {
 #ifdef NEBULA_BENCH_OPENMP
@@ -386,11 +397,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "burn: %.3f ns per iteration, %u per item\n", nsPerIteration, burnIterations);
     }
 
-    Camera camera;
-    camera.setView(glm::lookAt(glm::vec3(0.0f), glm::vec3(0.0f, 0.0f, -1.0f), glm::vec3(0.0f, 1.0f, 0.0f)));
-    const Frustum frustum = camera.buildFrustum();
-
-    std::mt19937 rng(42);
     std::mt19937 lightRng(7);
     const std::vector<glm::vec4> lights = makeLights(opt.lights, lightRng, opt.lightDepthMin, opt.lightDepthMax);
 
@@ -428,76 +434,18 @@ int main(int argc, char** argv) {
                 lightCounts[i] = n;
             };
 
-            runModes(opt, count, assignSliced);
+            u64 totalTests = 0;
+            for(u32 i = 0; i != count; ++i) {
+                totalTests += sliceLights[i / (tilesX * tilesY)].size();
+            }
+            const double itemCostNs = 1.3 * double(totalTests) / double(count);
+            runModes(opt, count, itemCostNs, assignSliced);
 
             u64 total = 0;
             for(const u32 n : lightCounts) {
                 total += n;
             }
             std::fprintf(stderr, "count %u: %.1f lights per cluster\n", count, double(total) / count);
-        } else if(opt.workload == "cull") {
-            std::uniform_real_distribution<float> xy(-50.0f, 50.0f);
-            std::uniform_real_distribution<float> z(-100.0f, 20.0f);
-            std::uniform_real_distribution<float> rad(0.1f, 3.0f);
-            std::vector<float> sx(count), sy(count), sz(count), sr(count);
-            std::vector<u8> visible(count);
-            for(u32 i = 0; i != count; ++i) {
-                sx[i] = xy(rng);
-                sy[i] = xy(rng);
-                sz[i] = z(rng);
-                sr[i] = rad(rng);
-            }
-
-            const glm::vec3 tip = frustum._tipPosition;
-            const glm::vec3 n0 = frustum._nearNormal;
-            const glm::vec3 n1 = frustum._bottomNormal;
-            const glm::vec3 n2 = frustum._topNormal;
-            const glm::vec3 n3 = frustum._leftNormal;
-            const glm::vec3 n4 = frustum._rightNormal;
-
-            const auto cullSoA = [&](u32 i) {
-                const float vx = sx[i] - tip.x;
-                const float vy = sy[i] - tip.y;
-                const float vz = sz[i] - tip.z;
-                const float r = sr[i];
-                visible[i] =
-                    ((vx * n0.x + vy * n0.y + vz * n0.z + r > 0.0f) ? 1u : 0u) &
-                    ((vx * n1.x + vy * n1.y + vz * n1.z + r > 0.0f) ? 1u : 0u) &
-                    ((vx * n2.x + vy * n2.y + vz * n2.z + r > 0.0f) ? 1u : 0u) &
-                    ((vx * n3.x + vy * n3.y + vz * n3.z + r > 0.0f) ? 1u : 0u) &
-                    ((vx * n4.x + vy * n4.y + vz * n4.z + r > 0.0f) ? 1u : 0u);
-            };
-
-            runModes(opt, count, cullSoA);
-
-            u32 visibleCount = 0;
-            for(const u8 v : visible) {
-                visibleCount += v;
-            }
-            std::fprintf(stderr, "count %u: %.0f%% visible\n", count, 100.0 * visibleCount / count);
-        } else if(opt.workload == "particles") {
-            std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
-            std::vector<float> px(count), py(count), pz(count), vx(count), vy(count), vz(count), life(count);
-            for(u32 i = 0; i != count; ++i) {
-                px[i] = dist(rng); py[i] = dist(rng); pz[i] = dist(rng);
-                vx[i] = dist(rng); vy[i] = dist(rng); vz[i] = dist(rng);
-                life[i] = 10.0f;
-            }
-            constexpr float dt = 1.0f / 60.0f;
-            constexpr float gravity = -9.81f;
-            constexpr float drag = 0.995f;
-
-            const auto updateSoA = [&](u32 i) {
-                const float nvx = vx[i] * drag;
-                const float nvy = (vy[i] + gravity * dt) * drag;
-                const float nvz = vz[i] * drag;
-                vx[i] = nvx; vy[i] = nvy; vz[i] = nvz;
-                px[i] += nvx * dt; py[i] += nvy * dt; pz[i] += nvz * dt;
-                life[i] -= dt;
-            };
-
-            runModes(opt, count, updateSoA);
-            std::fprintf(stderr, "count %u: px[0]=%.3f\n", count, double(px[0]));
         } else if(opt.workload == "synthetic") {
             const u32 heavy = heavyCount(opt, count);
             std::vector<float> results(count);
@@ -505,7 +453,8 @@ int main(int argc, char** argv) {
                 const u32 iterations = i < heavy ? burnIterations * heavyFactor : burnIterations;
                 results[i] = burn(iterations, float(i));
             };
-            runModes(opt, count, item);
+            const double avgCostNs = opt.costNs * (double(count) + double(heavy) * (heavyFactor - 1)) / double(count);
+            runModes(opt, count, avgCostNs, item);
             std::fprintf(stderr, "count %u: results[0]=%.3f\n", count, double(results[0]));
         } else {
             std::fprintf(stderr, "Unknown workload %s\n", opt.workload.c_str());
