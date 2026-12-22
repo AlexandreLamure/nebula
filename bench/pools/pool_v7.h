@@ -1,6 +1,4 @@
-// Act 3 (Card 9): PoolV7 — Lock-free worker wake-up.
-// Builds on PoolV6: replaces mutex + condition_variable with C++20 std::atomic<u32>::wait / notify
-// on a monotonic job epoch, removing mutex serialization on wake-up.
+// V7: give each contended atomic its own cache line, to avoid false sharing.
 
 #ifndef POOL_V7_H
 #define POOL_V7_H
@@ -12,14 +10,6 @@
 #include <cmath>
 #include <thread>
 #include <vector>
-
-#ifndef NEBULA_OPT_CUTOFF_NS
-#define NEBULA_OPT_CUTOFF_NS 50000.0
-#endif
-
-#ifndef NEBULA_OPT_CHUNK_NS
-#define NEBULA_OPT_CHUNK_NS 1000.0
-#endif
 
 namespace nebula {
 
@@ -43,10 +33,11 @@ class PoolV7 : NonMovable {
 
         template<typename F>
         void parallelFor(u32 count, const F& fn, double itemCostNs,
-            double cutoffNs = NEBULA_OPT_CUTOFF_NS, double targetChunkNs = NEBULA_OPT_CHUNK_NS) {
+            double cutoffNs = 50000.0, double targetChunkNs = 1000.0) {
             if(count == 0) {
                 return;
             }
+            // Waking workers costs more than such a small job
             if(itemCostNs > 0.0 && double(count) * itemCostNs < cutoffNs) {
                 for(u32 i = 0; i != count; ++i) {
                     fn(i);
@@ -132,13 +123,13 @@ class PoolV7 : NonMovable {
             }
         }
 
-        std::atomic<u32> _epoch{0};
-        std::atomic<u64> _next{0};
-        std::atomic<u32> _remaining{0};
+        alignas(64) std::atomic<u32> _epoch{0};
+        alignas(64) std::atomic<u64> _next{0};
+        alignas(64) std::atomic<u32> _remaining{0};
 
         // Current job. The caller writes it between jobs. _end and _chunkSize are atomic
         // because a late worker can read them at that time.
-        std::atomic<u64> _end{0};
+        alignas(64) std::atomic<u64> _end{0};
         std::atomic<u32> _chunkSize{1};
         std::atomic<bool> _stop{false};
         u64 _first = 0;

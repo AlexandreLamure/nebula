@@ -1,4 +1,4 @@
-// Benchmark baseline: one equal range per thread, including the caller.
+// V1: one equal range per thread, including the caller. Two barriers start and end each job.
 
 #ifndef POOL_V1_H
 #define POOL_V1_H

@@ -1,6 +1,4 @@
-// Act 3 (Card 8): PoolV6 — Per-chunk templated thunk.
-// Builds on PoolV5: replaces std::function<void(u32)> with a non-owning per-chunk function pointer
-// thunk, eliminating heap allocation / per-item indirect calls and unlocking inlining & SIMD.
+// V6: wake workers with an atomic wait on a job counter, instead of a mutex and a condition variable.
 
 #ifndef POOL_V6_H
 #define POOL_V6_H
@@ -10,18 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <condition_variable>
-#include <mutex>
 #include <thread>
 #include <vector>
-
-#ifndef NEBULA_OPT_CUTOFF_NS
-#define NEBULA_OPT_CUTOFF_NS 50000.0
-#endif
-
-#ifndef NEBULA_OPT_CHUNK_NS
-#define NEBULA_OPT_CHUNK_NS 1000.0
-#endif
 
 namespace nebula {
 
@@ -35,11 +23,9 @@ class PoolV6 : NonMovable {
         }
 
         ~PoolV6() {
-            {
-                std::lock_guard lock(_mutex);
-                _stop = true;
-            }
-            _work.notify_all();
+            _stop.store(true, std::memory_order_relaxed); // Published by _epoch.
+            _epoch.fetch_add(1, std::memory_order_release);
+            _epoch.notify_all();
             for(std::thread& worker : _workers) {
                 worker.join();
             }
@@ -47,10 +33,11 @@ class PoolV6 : NonMovable {
 
         template<typename F>
         void parallelFor(u32 count, const F& fn, double itemCostNs,
-            double cutoffNs = NEBULA_OPT_CUTOFF_NS, double targetChunkNs = NEBULA_OPT_CHUNK_NS) {
+            double cutoffNs = 50000.0, double targetChunkNs = 1000.0) {
             if(count == 0) {
                 return;
             }
+            // Waking workers costs more than such a small job
             if(itemCostNs > 0.0 && double(count) * itemCostNs < cutoffNs) {
                 for(u32 i = 0; i != count; ++i) {
                     fn(i);
@@ -72,33 +59,27 @@ class PoolV6 : NonMovable {
     private:
         using ChunkFn = void(*)(const void*, u32, u32);
 
-        struct Job {
-            u64 first;
-            u32 count;
-            u32 chunkSize;
-            const void* ctx;
-            ChunkFn chunkFn;
-        };
-
         void dispatch(u32 count, const void* ctx, ChunkFn chunkFn, u32 chunkSize) {
             chunkSize = std::max(1u, chunkSize);
             const u32 wake = std::min(u32(_workers.size()), (count - 1) / chunkSize);
-            const Job job{ _next.load(std::memory_order_relaxed), count, chunkSize, ctx, chunkFn };
-            {
-                std::lock_guard lock(_mutex);
-                _job = job;
-                _remaining.store(count, std::memory_order_relaxed);
-                _tickets = wake;
-            }
+            // The previous job is done, so no thread reads these fields anymore.
+            _first = _next.load(std::memory_order_relaxed);
+            _ctx = ctx;
+            _chunkFn = chunkFn;
+            _chunkSize.store(chunkSize, std::memory_order_relaxed);
+            _remaining.store(count, std::memory_order_relaxed);
+            _end.store(_first + count, std::memory_order_release); // Publish: chunks can be claimed from here.
+            _epoch.fetch_add(1, std::memory_order_release);
+
             if(wake == _workers.size() && wake != 0) {
-                _work.notify_all();
+                _epoch.notify_all();
             } else {
                 for(u32 i = 0; i != wake; ++i) {
-                    _work.notify_one();
+                    _epoch.notify_one();
                 }
             }
 
-            runChunks(job);
+            runChunks();
             u32 left = _remaining.load(std::memory_order_acquire);
             while(left != 0) {
                 _remaining.wait(left, std::memory_order_relaxed);
@@ -106,15 +87,21 @@ class PoolV6 : NonMovable {
             }
         }
 
-        void runChunks(const Job& job) {
+        void runChunks() {
+            // Jobs occupy consecutive ranges of one cursor, and a job starts only once the previous one
+            // is done. So if the claim succeeds, end is the current job's, even for a late worker.
+            const u64 end = _end.load(std::memory_order_acquire);
+            const u32 chunkSize = _chunkSize.load(std::memory_order_relaxed);
             u64 next = _next.load(std::memory_order_relaxed);
-            while(next - job.first < job.count) {
-                const u32 begin = u32(next - job.first);
-                const u32 size = std::min(job.chunkSize, job.count - begin);
+            while(next < end) {
+                const u32 size = u32(std::min<u64>(chunkSize, end - next));
                 if(!_next.compare_exchange_weak(next, next + size, std::memory_order_relaxed)) {
                     continue;
                 }
-                job.chunkFn(job.ctx, begin, begin + size);
+
+                // The job cannot end before our chunk does: its fields are safe to read.
+                const u32 begin = u32(next - _first);
+                _chunkFn(_ctx, begin, begin + size);
                 if(_remaining.fetch_sub(size, std::memory_order_acq_rel) == size) {
                     _remaining.notify_one();
                     return;
@@ -124,30 +111,31 @@ class PoolV6 : NonMovable {
         }
 
         void workerLoop() {
+            u32 seen = 0;
             for(;;) {
-                Job job;
-                {
-                    std::unique_lock lock(_mutex);
-                    _work.wait(lock, [this] {
-                        return _stop || (_tickets != 0 && _next.load(std::memory_order_relaxed) - _job.first < _job.count);
-                    });
-                    if(_stop) {
-                        return;
-                    }
-                    --_tickets;
-                    job = _job;
+                _epoch.wait(seen, std::memory_order_acquire);
+                // Load the epoch before _stop: seeing the last epoch guarantees seeing _stop.
+                seen = _epoch.load(std::memory_order_acquire);
+                if(_stop.load(std::memory_order_relaxed)) {
+                    return;
                 }
-                runChunks(job);
+                runChunks();
             }
         }
 
-        std::mutex _mutex;
-        std::condition_variable _work;
-        bool _stop = false;
-        u32 _tickets = 0;
-        Job _job{};
+        std::atomic<u32> _epoch{0};
         std::atomic<u64> _next{0};
         std::atomic<u32> _remaining{0};
+
+        // Current job. The caller writes it between jobs. _end and _chunkSize are atomic
+        // because a late worker can read them at that time.
+        std::atomic<u64> _end{0};
+        std::atomic<u32> _chunkSize{1};
+        std::atomic<bool> _stop{false};
+        u64 _first = 0;
+        const void* _ctx = nullptr;
+        ChunkFn _chunkFn = nullptr;
+
         std::vector<std::thread> _workers;
 };
 

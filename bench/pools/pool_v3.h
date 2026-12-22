@@ -1,4 +1,4 @@
-// Chapter 2: keep V2's chunks, wake only useful workers and wait for items.
+// V3: only involve useful workers. Wake one per extra chunk, and wait for the items, not for the workers.
 
 #ifndef POOL_V3_H
 #define POOL_V3_H
@@ -12,10 +12,6 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-
-#ifndef NEBULA_OPT_CHUNK_SIZE
-#define NEBULA_OPT_CHUNK_SIZE 16
-#endif
 
 namespace nebula {
 
@@ -40,7 +36,7 @@ class PoolV3 : NonMovable {
         }
 
         // One caller at a time. The caller takes part, so one chunk needs no worker.
-        void parallelFor(u32 count, const std::function<void(u32)>& fn, u32 chunkSize = NEBULA_OPT_CHUNK_SIZE) {
+        void parallelFor(u32 count, const std::function<void(u32)>& fn, u32 chunkSize = 16) {
             if(count == 0) {
                 return;
             }

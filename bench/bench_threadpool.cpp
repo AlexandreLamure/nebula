@@ -1,18 +1,21 @@
-// Benchmarks PoolV1..V3, PoolV5..V8, sequential, and OpenMP on the workloads from our blog post:
-//   lights     Clustered forward shading with depth-slice light lists (--lights, --light-depth).
-//   synthetic  Compute-bound FP math (--cost-ns, --shape even|front).
+// Times one parallelFor contender on one job. bench/run_post.py runs it for every table of the blog post.
 //
-// Contenders (--modes): sequential, v1, v2, v3, v5, v6, v7, v8, openmp.
-// Set NEBULA_POOL_WORKERS to override worker count (default: hardware_concurrency - 1).
-// Set OMP_WAIT_POLICY=passive or active when timing openmp.
+//   --mode      sequential, v1..v7, v3-spin200, v3-pause, v3-yield, openmp
+//   --workload  lights     assigns point lights to clusters (--lights, --light-depth)
+//               synthetic  computes for --cost-ns per item
+//   --chunk     items per chunk. 0: the default, 16 for v2, v3 and openmp, and sized by cost for v4 and later
+//
+// Prints one line: samples,median_ns,p10_ns,p90_ns,busy_threads
+// One contender per process, so that spinning workers cannot disturb another one.
 
 #include "pools/pool_v1.h"
 #include "pools/pool_v2.h"
 #include "pools/pool_v3.h"
+#include "pools/pool_v3_spin.h"
+#include "pools/pool_v4.h"
 #include "pools/pool_v5.h"
 #include "pools/pool_v6.h"
 #include "pools/pool_v7.h"
-#include "pools/pool_v8.h"
 
 #include <glm/glm.hpp>
 
@@ -21,7 +24,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <functional>
 #include <random>
 #include <string>
@@ -44,181 +46,194 @@ using namespace nebula;
 
 namespace {
 
+using Clock = std::chrono::steady_clock;
+
 struct Options {
-    std::string workload = "lights"; // "lights", "synthetic"
-    std::vector<u32> counts = { 3456 };
-    std::vector<std::string> modes = { "sequential", "v1", "v2", "v3" };
-    u32 grain = NEBULA_OPT_CHUNK_SIZE; // Chunk size for v2, v3, openmp
-    u32 gapUs = 0;                     // Gap before each timed call (us)
-    bool gapBusy = true;               // Busy-wait gap (caller busy, workers idle)
-    u32 minSamples = 50;
-    u32 maxSamples = 400;
-    u32 budgetMs = 2000;
-    u32 lights = 512;                  // lights: point lights in the frustum
-    float lightDepthMin = 0.5f;        // lights: depth range for light placement
+    std::string mode = "sequential";
+    std::string workload = "lights";
+    u32 count = 3456;
+    u32 threads = std::max(1u, std::thread::hardware_concurrency()); // Including the caller
+    u32 chunk = 0;
+    u32 gapUs = 0; // The caller is busy for this long before each call, like the rest of a frame
+    u32 samples = 400;
+    u32 lights = 512;
+    float lightDepthMin = 0.5f;
     float lightDepthMax = 120.0f;
-    double costNs = 1000.0;            // synthetic: cost of a normal item
-    std::string shape = "even";        // synthetic: "even" or "front" (first 2% cost 50x)
+    double costNs = 1000.0;
+    double nsPerIteration = 0.0; // synthetic: result of a previous --calibrate 1, 0 to measure it now
+    bool calibrate = false;
 };
 
-struct Stats {
-    u32 samples;
-    double median;
-    double p10;
-    double p90;
-    double min;
-    double cpuNs;       // Process CPU time per call across all threads
-    double ctxSwitches; // Context switches per call, -1 if unavailable
-};
-
-struct CpuUsage {
-    double ns;
-    double ctxSwitches;
-};
-
-u32 benchWorkerCount() {
-    static const u32 count = [] {
-        if(const char* env = std::getenv("NEBULA_POOL_WORKERS")) {
-            return u32(std::strtoul(env, nullptr, 10));
-        }
-        return std::max(1u, std::thread::hardware_concurrency()) - 1;
-    }();
-    return count;
+[[noreturn]] void fail(const std::string& message) {
+    std::fprintf(stderr, "%s\n", message.c_str());
+    std::exit(1);
 }
 
-CpuUsage cpuUsage() {
+Options parseOptions(int argc, char** argv) {
+    Options opt;
+    for(int i = 1; i < argc; i += 2) {
+        const std::string key = argv[i];
+        if(i + 1 == argc) {
+            fail("Missing value for " + key);
+        }
+        const char* value = argv[i + 1];
+        const u32 number = u32(std::strtoul(value, nullptr, 10));
+        if(key == "--mode") {
+            opt.mode = value;
+        } else if(key == "--workload") {
+            opt.workload = value;
+        } else if(key == "--count") {
+            opt.count = number;
+        } else if(key == "--threads") {
+            opt.threads = std::max(1u, number);
+        } else if(key == "--chunk") {
+            opt.chunk = number;
+        } else if(key == "--gap-us") {
+            opt.gapUs = number;
+        } else if(key == "--samples") {
+            opt.samples = std::max(1u, number);
+        } else if(key == "--lights") {
+            opt.lights = number;
+        } else if(key == "--light-depth") {
+            if(std::sscanf(value, "%f,%f", &opt.lightDepthMin, &opt.lightDepthMax) != 2) {
+                fail("--light-depth takes min,max");
+            }
+        } else if(key == "--cost-ns") {
+            opt.costNs = std::atof(value);
+        } else if(key == "--ns-per-iteration") {
+            opt.nsPerIteration = std::atof(value);
+        } else if(key == "--calibrate") {
+            opt.calibrate = number != 0;
+        } else {
+            fail("Unknown option " + key);
+        }
+    }
+    return opt;
+}
+
+// --- Measure ---
+
+double processCpuNs() {
 #ifdef _WIN32
     FILETIME creation, exit, kernel, user;
     GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user);
     const auto ticks = [](FILETIME t) { return double((u64(t.dwHighDateTime) << 32) | t.dwLowDateTime); };
-    return CpuUsage{ (ticks(kernel) + ticks(user)) * 100.0, -1.0 };
+    return (ticks(kernel) + ticks(user)) * 100.0;
 #else
     rusage usage = {};
     getrusage(RUSAGE_SELF, &usage);
     const auto ns = [](timeval t) { return double(t.tv_sec) * 1e9 + double(t.tv_usec) * 1e3; };
-    return CpuUsage{ ns(usage.ru_utime) + ns(usage.ru_stime), double(usage.ru_nvcsw + usage.ru_nivcsw) };
+    return ns(usage.ru_utime) + ns(usage.ru_stime);
 #endif
 }
 
-void spinFor(std::chrono::nanoseconds duration) {
-    const auto end = std::chrono::steady_clock::now() + duration;
-    while(std::chrono::steady_clock::now() < end) {
-    }
-}
-
-void waitGap(const Options& opt) {
-    if(opt.gapUs == 0) {
-        return;
-    }
-    if(opt.gapBusy) {
-        spinFor(std::chrono::microseconds(opt.gapUs));
-    } else {
-        std::this_thread::sleep_for(std::chrono::microseconds(opt.gapUs));
-    }
+double elapsedNs(Clock::time_point begin) {
+    return std::chrono::duration<double, std::nano>(Clock::now() - begin).count();
 }
 
 template<typename F>
-Stats measure(const Options& opt, F&& call) {
-    using clock = std::chrono::steady_clock;
-
+void measure(const Options& opt, const F& call) {
     for(u32 i = 0; i != 20; ++i) {
         call();
     }
 
-    std::vector<double> ns;
-    ns.reserve(opt.maxSamples);
-    const CpuUsage cpuBefore = cpuUsage();
-    const auto end = clock::now() + std::chrono::milliseconds(opt.budgetMs);
-    while(ns.size() < opt.maxSamples && (ns.size() < opt.minSamples || clock::now() < end)) {
-        waitGap(opt);
-        const auto t0 = clock::now();
+    std::vector<double> ns(opt.samples);
+    const double cpuBegin = processCpuNs();
+    const auto begin = Clock::now();
+    for(double& sample : ns) {
+        if(opt.gapUs != 0) {
+            const auto gapBegin = Clock::now();
+            while(elapsedNs(gapBegin) < opt.gapUs * 1000.0) {
+            }
+        }
+        const auto callBegin = Clock::now();
         call();
-        const auto t1 = clock::now();
-        ns.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count());
+        sample = elapsedNs(callBegin);
     }
-    const CpuUsage cpuAfter = cpuUsage();
-    const double calls = double(ns.size());
+    const double busyThreads = (processCpuNs() - cpuBegin) / elapsedNs(begin);
 
     std::sort(ns.begin(), ns.end());
-    const auto pct = [&](double p) { return ns[size_t(p * double(ns.size() - 1))]; };
-    return Stats{
-        u32(ns.size()), pct(0.5), pct(0.1), pct(0.9), ns.front(),
-        (cpuAfter.ns - cpuBefore.ns) / calls,
-        cpuAfter.ctxSwitches < 0.0 ? -1.0 : (cpuAfter.ctxSwitches - cpuBefore.ctxSwitches) / calls
-    };
+    const auto percentile = [&](double p) { return ns[size_t(p * double(ns.size() - 1))]; };
+    std::printf("%u,%.0f,%.0f,%.0f,%.1f\n", opt.samples, percentile(0.5), percentile(0.1), percentile(0.9), busyThreads);
 }
 
-void printRow(const Options& opt, const char* mode, u32 count, const Stats& s) {
-    std::printf("%s,%s,%u,%u,%u,%u,%u,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f\n",
-        opt.workload.c_str(), mode, count, opt.gapUs, std::thread::hardware_concurrency(), benchWorkerCount(),
-        s.samples, s.median, s.p10, s.p90, s.min, s.cpuNs, s.ctxSwitches);
-    std::fflush(stdout);
-}
-
-bool hasMode(const Options& opt, const char* mode) {
-    return std::find(opt.modes.begin(), opt.modes.end(), mode) != opt.modes.end();
-}
-
-// One instance per contender, created only when selected.
+// Keeps the pool's cache lines apart from the job's variables, which are on the same stack.
+// 128 because the CPU can prefetch cache lines in pairs.
 template<typename Pool>
-Pool& benchPool() {
-    static Pool pool(benchWorkerCount());
-    return pool;
+struct alignas(128) Isolated : Pool {
+    using Pool::Pool;
+};
+
+// V4 and later size chunks by cost. A forced chunk size also turns the sequential cutoff off.
+template<typename Pool, typename F>
+void measureCostPool(const Options& opt, double itemCostNs, const F& fn) {
+    Isolated<Pool> pool(opt.threads - 1);
+    if(opt.chunk != 0) {
+        measure(opt, [&] { pool.parallelFor(opt.count, fn, 1.0, 0.0, double(opt.chunk)); });
+    } else {
+        measure(opt, [&] { pool.parallelFor(opt.count, fn, itemCostNs); });
+    }
 }
 
 template<typename F>
-void runModes(const Options& opt, u32 count, double itemCostNs, const F& fn) {
-    if(hasMode(opt, "sequential")) {
-        printRow(opt, "sequential", count, measure(opt, [&] {
-            for(u32 i = 0; i != count; ++i) {
+void run(const Options& opt, double itemCostNs, const F& fn) {
+    const u32 workers = opt.threads - 1;
+    const u32 chunk = opt.chunk != 0 ? opt.chunk : 16;
+    const std::function<void(u32)> stdFn = fn; // Built once: only its calls are timed
+
+    const auto spin = [&](u32 spinUs, bool yield) {
+        Isolated<PoolV3Spin> pool(workers, spinUs, yield);
+        measure(opt, [&] { pool.parallelFor(opt.count, stdFn, chunk); });
+    };
+
+    if(opt.mode == "sequential") {
+        measure(opt, [&] {
+            for(u32 i = 0; i != opt.count; ++i) {
                 fn(i);
             }
-        }));
-    }
-    if(hasMode(opt, "v1")) {
-        const std::function<void(u32)> each = fn;
-        printRow(opt, "v1", count, measure(opt, [&] { benchPool<PoolV1>().parallelFor(count, each); }));
-    }
-    if(hasMode(opt, "v2")) {
-        const std::function<void(u32)> each = fn;
-        printRow(opt, "v2", count, measure(opt, [&] { benchPool<PoolV2>().parallelFor(count, each, opt.grain); }));
-    }
-    if(hasMode(opt, "v3")) {
-        const std::function<void(u32)> each = fn;
-        printRow(opt, "v3", count, measure(opt, [&] { benchPool<PoolV3>().parallelFor(count, each, opt.grain); }));
-    }
-    if(hasMode(opt, "v5")) {
-        const std::function<void(u32)> each = fn;
-        printRow(opt, "v5", count, measure(opt, [&] { benchPool<PoolV5>().parallelFor(count, each, itemCostNs); }));
-    }
-    if(hasMode(opt, "v6")) {
-        printRow(opt, "v6", count, measure(opt, [&] { benchPool<PoolV6>().parallelFor(count, fn, itemCostNs); }));
-    }
-    if(hasMode(opt, "v7")) {
-        printRow(opt, "v7", count, measure(opt, [&] { benchPool<PoolV7>().parallelFor(count, fn, itemCostNs); }));
-    }
-    if(hasMode(opt, "v8")) {
-        printRow(opt, "v8", count, measure(opt, [&] { benchPool<PoolV8>().parallelFor(count, fn, itemCostNs); }));
-    }
-    if(hasMode(opt, "openmp")) {
+        });
+    } else if(opt.mode == "v1") {
+        Isolated<PoolV1> pool(workers);
+        measure(opt, [&] { pool.parallelFor(opt.count, stdFn); });
+    } else if(opt.mode == "v2") {
+        Isolated<PoolV2> pool(workers);
+        measure(opt, [&] { pool.parallelFor(opt.count, stdFn, chunk); });
+    } else if(opt.mode == "v3") {
+        Isolated<PoolV3> pool(workers);
+        measure(opt, [&] { pool.parallelFor(opt.count, stdFn, chunk); });
+    } else if(opt.mode == "v3-spin200") {
+        spin(200, false);
+    } else if(opt.mode == "v3-pause") {
+        spin(PoolV3Spin::spinForever, false);
+    } else if(opt.mode == "v3-yield") {
+        spin(PoolV3Spin::spinForever, true);
+    } else if(opt.mode == "v4") {
+        measureCostPool<PoolV4>(opt, itemCostNs, stdFn);
+    } else if(opt.mode == "v5") {
+        measureCostPool<PoolV5>(opt, itemCostNs, fn);
+    } else if(opt.mode == "v6") {
+        measureCostPool<PoolV6>(opt, itemCostNs, fn);
+    } else if(opt.mode == "v7") {
+        measureCostPool<PoolV7>(opt, itemCostNs, fn);
+    } else if(opt.mode == "openmp") {
 #ifdef NEBULA_BENCH_OPENMP
-        const int grain = int(std::max(1u, opt.grain));
-        const char* policy = std::getenv("OMP_WAIT_POLICY");
-        const bool passive = policy && (std::strcmp(policy, "passive") == 0 || std::strcmp(policy, "PASSIVE") == 0);
-        printRow(opt, passive ? "openmp-passive" : "openmp", count, measure(opt, [&] {
-            #pragma omp parallel for schedule(dynamic, grain)
-            for(int i = 0; i < int(count); ++i) {
+        omp_set_num_threads(int(opt.threads));
+        measure(opt, [&] {
+            #pragma omp parallel for schedule(dynamic, int(chunk))
+            for(int i = 0; i < int(opt.count); ++i) {
                 fn(u32(i));
             }
-        }));
+        });
 #else
-        std::fprintf(stderr, "Built without OpenMP\n");
-        std::exit(1);
+        fail("Built without OpenMP");
 #endif
+    } else {
+        fail("Unknown mode " + opt.mode);
     }
 }
 
-// --- Clustered forward light assignment (depth-sliced) ---
+// --- Clustered lights: find the lights that touch each cluster of the view frustum ---
+
 struct ClusterBox {
     glm::vec3 min;
     glm::vec3 max;
@@ -231,17 +246,13 @@ constexpr float clusterNear = 0.1f;
 constexpr float clusterFar = 1000.0f;
 constexpr u32 tilesX = 16;
 constexpr u32 tilesY = 9;
-
-u32 sliceCount(u32 count) {
-    return (count + tilesX * tilesY - 1) / (tilesX * tilesY);
-}
+constexpr double lightTestNs = 1.3; // Measured on the i9-14900F
 
 float sliceDepth(u32 z, u32 slices) {
     return clusterNear * std::pow(clusterFar / clusterNear, float(z) / float(slices));
 }
 
-std::vector<ClusterBox> makeClusters(u32 count) {
-    const u32 slices = sliceCount(count);
+std::vector<ClusterBox> makeClusters(u32 count, u32 slices) {
     std::vector<ClusterBox> clusters(count);
     for(u32 i = 0; i != count; ++i) {
         const u32 x = i % tilesX;
@@ -263,12 +274,13 @@ std::vector<ClusterBox> makeClusters(u32 count) {
     return clusters;
 }
 
-std::vector<glm::vec4> makeLights(u32 count, std::mt19937& rng, float depthMin, float depthMax) {
+std::vector<glm::vec4> makeLights(const Options& opt) {
+    std::mt19937 rng(7);
     std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
-    std::uniform_real_distribution<float> depth(depthMin, depthMax);
+    std::uniform_real_distribution<float> depth(opt.lightDepthMin, opt.lightDepthMax);
     std::uniform_real_distribution<float> radius(1.0f, 8.0f);
 
-    std::vector<glm::vec4> lights(count);
+    std::vector<glm::vec4> lights(opt.lights);
     for(glm::vec4& light : lights) {
         const float d = depth(rng);
         light = glm::vec4(unit(rng) * tanHalfFovY * aspect * d, unit(rng) * tanHalfFovY * d, -d, radius(rng));
@@ -276,8 +288,55 @@ std::vector<glm::vec4> makeLights(u32 count, std::mt19937& rng, float depthMin, 
     return lights;
 }
 
-// --- Synthetic FP compute workload ---
-[[gnu::noinline]] float burn(u32 iterations, float seed) {
+void runLights(const Options& opt) {
+    const u32 slices = (opt.count + tilesX * tilesY - 1) / (tilesX * tilesY);
+    const std::vector<ClusterBox> clusters = makeClusters(opt.count, slices);
+    const std::vector<glm::vec4> lights = makeLights(opt);
+
+    // A cluster only tests the lights that reach its depth slice
+    std::vector<std::vector<u32>> sliceLights(slices);
+    for(u32 z = 0; z != slices; ++z) {
+        for(u32 l = 0; l != opt.lights; ++l) {
+            const float depth = -lights[l].z;
+            const float radius = lights[l].w;
+            if(depth - radius <= sliceDepth(z + 1, slices) && depth + radius >= sliceDepth(z, slices)) {
+                sliceLights[z].push_back(l);
+            }
+        }
+    }
+
+    u64 tests = 0;
+    for(u32 i = 0; i != opt.count; ++i) {
+        tests += sliceLights[i / (tilesX * tilesY)].size();
+    }
+
+    std::vector<u32> lightCounts(opt.count);
+    std::vector<u32> lightIndices(size_t(opt.count) * maxLightsPerCluster);
+    run(opt, lightTestNs * double(tests) / double(opt.count), [&](u32 i) {
+        const ClusterBox& box = clusters[i];
+        u32* indices = &lightIndices[size_t(i) * maxLightsPerCluster];
+        u32 n = 0;
+        for(const u32 l : sliceLights[i / (tilesX * tilesY)]) {
+            const glm::vec3 pos = glm::vec3(lights[l]);
+            const float radius = lights[l].w;
+            const glm::vec3 d = pos - glm::clamp(pos, box.min, box.max);
+            if(glm::dot(d, d) <= radius * radius && n != maxLightsPerCluster) {
+                indices[n++] = l;
+            }
+        }
+        lightCounts[i] = n;
+    });
+}
+
+// --- Synthetic: math only, with a chosen cost per item ---
+
+// Not inlined, so an item costs the same in every contender
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+[[gnu::noinline]]
+#endif
+float burn(u32 iterations, float seed) {
     float a = seed;
     float b = seed + 1.0f;
     float c = seed + 2.0f;
@@ -292,175 +351,36 @@ std::vector<glm::vec4> makeLights(u32 count, std::mt19937& rng, float depthMin, 
 }
 
 double calibrateBurn() {
-    using clock = std::chrono::steady_clock;
     constexpr u32 iterations = 20'000'000;
     double best = 1e30;
     volatile float sink = 0.0f;
-    for(u32 run = 0; run != 5; ++run) {
-        const auto t0 = clock::now();
-        sink = sink + burn(iterations, float(run));
-        best = std::min(best, std::chrono::duration<double, std::nano>(clock::now() - t0).count());
+    for(u32 i = 0; i != 5; ++i) {
+        const auto begin = Clock::now();
+        sink = sink + burn(iterations, float(i));
+        best = std::min(best, elapsedNs(begin));
     }
     return best / iterations;
 }
 
-constexpr u32 heavyFactor = 50;
-constexpr u32 heavyPerMille = 20;
-
-u32 heavyCount(const Options& opt, u32 count) {
-    return opt.shape == "front" ? std::max(1u, count * heavyPerMille / 1000) : 0;
-}
-
-// --- CLI parsing ---
-std::vector<std::string> parseModes(const char* arg) {
-    std::vector<std::string> modes;
-    std::string mode;
-    for(const char* p = arg; ; ++p) {
-        if(*p == ',' || *p == '\0') {
-            modes.push_back(mode);
-            mode.clear();
-            if(*p == '\0') {
-                break;
-            }
-        } else {
-            mode += *p;
-        }
-    }
-    return modes;
-}
-
-std::vector<u32> parseCounts(const char* arg) {
-    std::vector<u32> counts;
-    for(const char* p = arg; *p; ) {
-        char* next = nullptr;
-        counts.push_back(u32(std::strtoul(p, &next, 10)));
-        p = (*next == ',') ? next + 1 : next;
-    }
-    return counts;
-}
-
-Options parseOptions(int argc, char** argv) {
-    Options opt;
-    for(int i = 1; i + 1 < argc; i += 2) {
-        const std::string key = argv[i];
-        const char* value = argv[i + 1];
-        if(key == "--workload") {
-            opt.workload = value;
-        } else if(key == "--counts") {
-            opt.counts = parseCounts(value);
-        } else if(key == "--modes") {
-            opt.modes = parseModes(value);
-        } else if(key == "--grain") {
-            opt.grain = u32(std::atoi(value));
-        } else if(key == "--gap-us") {
-            opt.gapUs = u32(std::atoi(value));
-        } else if(key == "--gap-busy") {
-            opt.gapBusy = std::atoi(value) != 0;
-        } else if(key == "--max-samples") {
-            opt.maxSamples = u32(std::atoi(value));
-        } else if(key == "--budget-ms") {
-            opt.budgetMs = u32(std::atoi(value));
-        } else if(key == "--lights") {
-            opt.lights = u32(std::atoi(value));
-        } else if(key == "--light-depth") {
-            if(std::sscanf(value, "%f,%f", &opt.lightDepthMin, &opt.lightDepthMax) != 2) {
-                std::fprintf(stderr, "--light-depth takes min,max\n");
-                std::exit(1);
-            }
-        } else if(key == "--cost-ns") {
-            opt.costNs = std::atof(value);
-        } else if(key == "--shape") {
-            opt.shape = value;
-        } else {
-            std::fprintf(stderr, "Unknown option %s\n", key.c_str());
-            std::exit(1);
-        }
-    }
-    return opt;
+void runSynthetic(const Options& opt) {
+    const double nsPerIteration = opt.nsPerIteration > 0.0 ? opt.nsPerIteration : calibrateBurn();
+    const u32 iterations = u32(std::max(1.0, std::round(opt.costNs / nsPerIteration)));
+    std::vector<float> results(opt.count);
+    run(opt, opt.costNs, [&](u32 i) { results[i] = burn(iterations, float(i)); });
 }
 
 }
 
 int main(int argc, char** argv) {
     const Options opt = parseOptions(argc, argv);
-
-#ifdef NEBULA_BENCH_OPENMP
-    omp_set_num_threads(int(benchWorkerCount() + 1));
-#endif
-
-    std::printf("workload,mode,count,gap_us,hw_threads,workers,samples,median_ns,p10_ns,p90_ns,min_ns,cpu_ns,ctx_switches\n");
-
-    u32 burnIterations = 0;
-    if(opt.workload == "synthetic") {
-        const double nsPerIteration = calibrateBurn();
-        burnIterations = u32(std::max(0.0, std::round(opt.costNs / nsPerIteration)));
-        std::fprintf(stderr, "burn: %.3f ns per iteration, %u per item\n", nsPerIteration, burnIterations);
+    if(opt.calibrate) {
+        std::printf("%.4f\n", calibrateBurn());
+    } else if(opt.workload == "lights") {
+        runLights(opt);
+    } else if(opt.workload == "synthetic") {
+        runSynthetic(opt);
+    } else {
+        fail("Unknown workload " + opt.workload);
     }
-
-    std::mt19937 lightRng(7);
-    const std::vector<glm::vec4> lights = makeLights(opt.lights, lightRng, opt.lightDepthMin, opt.lightDepthMax);
-
-    for(const u32 count : opt.counts) {
-        if(opt.workload == "lights") {
-            const std::vector<ClusterBox> clusters = makeClusters(count);
-            const u32 slices = sliceCount(count);
-            std::vector<std::vector<u32>> sliceLights(slices);
-            for(u32 z = 0; z != slices; ++z) {
-                const float d0 = sliceDepth(z, slices);
-                const float d1 = sliceDepth(z + 1, slices);
-                for(u32 l = 0; l != opt.lights; ++l) {
-                    const float depth = -lights[l].z;
-                    if(depth - lights[l].w <= d1 && depth + lights[l].w >= d0) {
-                        sliceLights[z].push_back(l);
-                    }
-                }
-            }
-
-            std::vector<u32> lightCounts(count);
-            std::vector<u32> lightScratch(size_t(count) * maxLightsPerCluster);
-            const auto assignSliced = [&](u32 i) {
-                const ClusterBox& box = clusters[i];
-                const std::vector<u32>& candidates = sliceLights[i / (tilesX * tilesY)];
-                u32* indices = &lightScratch[size_t(i) * maxLightsPerCluster];
-                u32 n = 0;
-                for(const u32 l : candidates) {
-                    const glm::vec3 pos = glm::vec3(lights[l]);
-                    const float radius = lights[l].w;
-                    const glm::vec3 d = pos - glm::clamp(pos, box.min, box.max);
-                    if(glm::dot(d, d) <= radius * radius && n != maxLightsPerCluster) {
-                        indices[n++] = l;
-                    }
-                }
-                lightCounts[i] = n;
-            };
-
-            u64 totalTests = 0;
-            for(u32 i = 0; i != count; ++i) {
-                totalTests += sliceLights[i / (tilesX * tilesY)].size();
-            }
-            const double itemCostNs = 1.3 * double(totalTests) / double(count);
-            runModes(opt, count, itemCostNs, assignSliced);
-
-            u64 total = 0;
-            for(const u32 n : lightCounts) {
-                total += n;
-            }
-            std::fprintf(stderr, "count %u: %.1f lights per cluster\n", count, double(total) / count);
-        } else if(opt.workload == "synthetic") {
-            const u32 heavy = heavyCount(opt, count);
-            std::vector<float> results(count);
-            const auto item = [&](u32 i) {
-                const u32 iterations = i < heavy ? burnIterations * heavyFactor : burnIterations;
-                results[i] = burn(iterations, float(i));
-            };
-            const double avgCostNs = opt.costNs * (double(count) + double(heavy) * (heavyFactor - 1)) / double(count);
-            runModes(opt, count, avgCostNs, item);
-            std::fprintf(stderr, "count %u: results[0]=%.3f\n", count, double(results[0]));
-        } else {
-            std::fprintf(stderr, "Unknown workload %s\n", opt.workload.c_str());
-            return 1;
-        }
-    }
-
     return 0;
 }

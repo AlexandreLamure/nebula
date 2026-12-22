@@ -1,5 +1,4 @@
-// Act 3 (Card 7): PoolV5 — Cost-based API (sequential cutoff + work-based chunk sizing).
-// Builds on PoolV3: uses caller's estimated itemCostNs to run tiny jobs inline and size chunks automatically.
+// V5: call the user's function once per chunk through a template thunk, instead of a std::function per item.
 
 #ifndef POOL_V5_H
 #define POOL_V5_H
@@ -10,18 +9,9 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
-#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
-
-#ifndef NEBULA_OPT_CUTOFF_NS
-#define NEBULA_OPT_CUTOFF_NS 50000.0 // 50 us: below this, run inline on the caller
-#endif
-
-#ifndef NEBULA_OPT_CHUNK_NS
-#define NEBULA_OPT_CHUNK_NS 1000.0 // 1 us of estimated work per chunk
-#endif
 
 namespace nebula {
 
@@ -45,11 +35,13 @@ class PoolV5 : NonMovable {
             }
         }
 
-        void parallelFor(u32 count, const std::function<void(u32)>& fn, double itemCostNs,
-            double cutoffNs = NEBULA_OPT_CUTOFF_NS, double targetChunkNs = NEBULA_OPT_CHUNK_NS) {
+        template<typename F>
+        void parallelFor(u32 count, const F& fn, double itemCostNs,
+            double cutoffNs = 50000.0, double targetChunkNs = 1000.0) {
             if(count == 0) {
                 return;
             }
+            // Waking workers costs more than such a small job
             if(itemCostNs > 0.0 && double(count) * itemCostNs < cutoffNs) {
                 for(u32 i = 0; i != count; ++i) {
                     fn(i);
@@ -59,24 +51,33 @@ class PoolV5 : NonMovable {
             const u32 chunkSize = itemCostNs > 0.0
                 ? u32(std::max(1.0, std::ceil(targetChunkNs / itemCostNs)))
                 : 16u;
-            dispatch(count, fn, chunkSize);
+            const auto thunk = [](const void* ctx, u32 begin, u32 end) {
+                const F& f = *static_cast<const F*>(ctx);
+                for(u32 i = begin; i != end; ++i) {
+                    f(i);
+                }
+            };
+            dispatch(count, &fn, thunk, chunkSize);
         }
 
     private:
+        using ChunkFn = void(*)(const void*, u32, u32);
+
         struct Job {
             u64 first;
             u32 count;
             u32 chunkSize;
+            const void* ctx;
+            ChunkFn chunkFn;
         };
 
-        void dispatch(u32 count, const std::function<void(u32)>& fn, u32 chunkSize) {
+        void dispatch(u32 count, const void* ctx, ChunkFn chunkFn, u32 chunkSize) {
             chunkSize = std::max(1u, chunkSize);
             const u32 wake = std::min(u32(_workers.size()), (count - 1) / chunkSize);
-            const Job job{ _next.load(std::memory_order_relaxed), count, chunkSize };
+            const Job job{ _next.load(std::memory_order_relaxed), count, chunkSize, ctx, chunkFn };
             {
                 std::lock_guard lock(_mutex);
                 _job = job;
-                _fn = &fn;
                 _remaining.store(count, std::memory_order_relaxed);
                 _tickets = wake;
             }
@@ -104,10 +105,7 @@ class PoolV5 : NonMovable {
                 if(!_next.compare_exchange_weak(next, next + size, std::memory_order_relaxed)) {
                     continue;
                 }
-                const auto& fn = *_fn;
-                for(u32 i = begin; i != begin + size; ++i) {
-                    fn(i);
-                }
+                job.chunkFn(job.ctx, begin, begin + size);
                 if(_remaining.fetch_sub(size, std::memory_order_acq_rel) == size) {
                     _remaining.notify_one();
                     return;
@@ -139,7 +137,6 @@ class PoolV5 : NonMovable {
         bool _stop = false;
         u32 _tickets = 0;
         Job _job{};
-        const std::function<void(u32)>* _fn = nullptr;
         std::atomic<u64> _next{0};
         std::atomic<u32> _remaining{0};
         std::vector<std::thread> _workers;

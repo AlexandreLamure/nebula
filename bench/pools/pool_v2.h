@@ -1,4 +1,4 @@
-// Chapter 1: the caller and workers claim chunks instead of fixed ranges.
+// V2: threads claim small chunks instead of fixed ranges, so uneven items balance out.
 
 #ifndef POOL_V2_H
 #define POOL_V2_H
@@ -11,10 +11,6 @@
 #include <functional>
 #include <thread>
 #include <vector>
-
-#ifndef NEBULA_OPT_CHUNK_SIZE
-#define NEBULA_OPT_CHUNK_SIZE 16
-#endif
 
 namespace nebula {
 
@@ -36,7 +32,7 @@ class PoolV2 : NonMovable {
         }
 
         // One caller at a time. The barriers publish the job and protect fn's lifetime.
-        void parallelFor(u32 count, const std::function<void(u32)>& fn, u32 chunkSize = NEBULA_OPT_CHUNK_SIZE) {
+        void parallelFor(u32 count, const std::function<void(u32)>& fn, u32 chunkSize = 16) {
             _fn = &fn;
             _count = count;
             _chunkSize = std::max(1u, chunkSize);
