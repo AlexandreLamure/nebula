@@ -93,7 +93,7 @@ if(NEBULA_BUILD_BENCH)
         target_compile_definitions(bench_threadpool PRIVATE NEBULA_BENCH_OPENMP)
     endif()
 
-    # Correctness check for PoolV1, PoolV2, and PoolV3
+    # Correctness check for every bench pool
     add_executable(stress_threadpool bench/stress_threadpool.cpp src/utils.cpp)
     target_link_libraries(stress_threadpool Threads::Threads)
     target_compile_options(stress_threadpool PRIVATE ${COMPILE_OPTIONS})

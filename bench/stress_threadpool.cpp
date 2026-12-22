@@ -1,5 +1,5 @@
-// Checks that parallelFor runs every index exactly once, over many back-to-back jobs.
-// Usage: stress_threadpool [jobs] [v1|v2|v3|v5|v6|v7|v8]
+// Checks that parallelFor runs every index exactly once, over many back-to-back jobs and that pools shut down cleanly.
+// Usage: stress_threadpool [jobs] [v1|v2|v3|v5|v6|v7|v8] [shutdown rounds]
 // Set NEBULA_POOL_WORKERS to override worker count (default: hardware_concurrency - 1).
 
 #include "pools/pool_v1.h"
@@ -15,7 +15,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <memory>
 #include <random>
 #include <string>
 #include <thread>
@@ -30,36 +29,10 @@ static u32 benchWorkerCount() {
     return std::max(1u, std::thread::hardware_concurrency()) - 1;
 }
 
-int main(int argc, char** argv) {
-    const u32 jobs = argc > 1 ? u32(std::atoi(argv[1])) : 200000;
-    const std::string mode = argc > 2 ? argv[2] : "v8";
-    const u32 workers = benchWorkerCount();
-
-    std::unique_ptr<PoolV1> poolV1;
-    std::unique_ptr<PoolV2> poolV2;
-    std::unique_ptr<PoolV3> poolV3;
-    std::unique_ptr<PoolV5> poolV5;
-    std::unique_ptr<PoolV6> poolV6;
-    std::unique_ptr<PoolV7> poolV7;
-    std::unique_ptr<PoolV8> poolV8;
-    if(mode == "v1") {
-        poolV1 = std::make_unique<PoolV1>(workers);
-    } else if(mode == "v2") {
-        poolV2 = std::make_unique<PoolV2>(workers);
-    } else if(mode == "v3") {
-        poolV3 = std::make_unique<PoolV3>(workers);
-    } else if(mode == "v5") {
-        poolV5 = std::make_unique<PoolV5>(workers);
-    } else if(mode == "v6") {
-        poolV6 = std::make_unique<PoolV6>(workers);
-    } else if(mode == "v7") {
-        poolV7 = std::make_unique<PoolV7>(workers);
-    } else if(mode == "v8") {
-        poolV8 = std::make_unique<PoolV8>(workers);
-    } else {
-        std::fprintf(stderr, "Expected v1, v2, v3, v5, v6, v7 or v8, got %s\n", mode.c_str());
-        return 1;
-    }
+// Runs jobs back to back and checks every index. run(pool, job, count, grain, fn) calls parallelFor.
+template<typename Pool, typename Run>
+static bool checkJobs(u32 workers, u32 jobs, const Run& run) {
+    Pool pool(workers);
 
     std::mt19937 rng(1);
     std::uniform_int_distribution<u32> countDist(0, 5000);
@@ -77,34 +50,18 @@ int main(int argc, char** argv) {
             hits[i].store(0, std::memory_order_relaxed);
         }
 
-        const auto fn = [&](u32 i) {
+        run(pool, job, count, grain, [&](u32 i) {
             if(i >= count) {
                 std::fprintf(stderr, "FAIL: job %u, count %u, grain %u: index %u out of range\n", job, count, grain, i);
                 std::abort();
             }
             hits[i].fetch_add(1, std::memory_order_relaxed);
-        };
-        const double itemCostNs = (job % 3 == 0) ? 5.0 : double(1000.0 / double(grain));
-        if(poolV1) {
-            poolV1->parallelFor(count, fn);
-        } else if(poolV2) {
-            poolV2->parallelFor(count, fn, grain);
-        } else if(poolV3) {
-            poolV3->parallelFor(count, fn, grain);
-        } else if(poolV5) {
-            poolV5->parallelFor(count, fn, itemCostNs);
-        } else if(poolV6) {
-            poolV6->parallelFor(count, fn, itemCostNs);
-        } else if(poolV7) {
-            poolV7->parallelFor(count, fn, itemCostNs);
-        } else {
-            poolV8->parallelFor(count, fn, itemCostNs);
-        }
+        });
 
         for(u32 i = 0; i != count; ++i) {
             if(hits[i].load(std::memory_order_relaxed) != 1) {
                 std::printf("FAIL: job %u, count %u, grain %u: index %u ran %u times\n", job, count, grain, i, hits[i].load());
-                return 1;
+                return false;
             }
         }
 
@@ -113,7 +70,63 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
     }
+    return true;
+}
 
+// Destroys pools while workers are starting, working or falling asleep. A lost wake-up hangs here.
+template<typename Pool, typename Run>
+static void checkShutdown(u32 workers, u32 rounds, const Run& run) {
+    for(u32 round = 0; round != rounds; ++round) {
+        std::atomic<u32> sum{0};
+        Pool pool(workers);
+        for(u32 job = 0; job != round % 4; ++job) {
+            run(pool, 1, 1000, 1, [&](u32 i) { sum.fetch_add(i, std::memory_order_relaxed); });
+        }
+    }
+}
+
+template<typename Pool, typename Run>
+static int stress(const std::string& mode, u32 jobs, u32 rounds, const Run& run) {
+    const u32 workers = benchWorkerCount();
+    if(!checkJobs<Pool>(workers, jobs, run)) {
+        return 1;
+    }
     std::printf("OK: %u jobs, %u workers (%s)\n", jobs, workers, mode.c_str());
+    std::fflush(stdout);
+    checkShutdown<Pool>(workers, rounds, run);
+    std::printf("OK: %u shutdowns (%s)\n", rounds, mode.c_str());
     return 0;
+}
+
+int main(int argc, char** argv) {
+    const u32 jobs = argc > 1 ? u32(std::atoi(argv[1])) : 200000;
+    const std::string mode = argc > 2 ? argv[2] : "v8";
+    const u32 rounds = argc > 3 ? u32(std::atoi(argv[3])) : 5000;
+
+    const auto runRanges = [](auto& pool, u32, u32 count, u32, const auto& fn) { pool.parallelFor(count, fn); };
+    const auto runChunks = [](auto& pool, u32, u32 count, u32 grain, const auto& fn) { pool.parallelFor(count, fn, grain); };
+    // Costs give chunks of grain items. No cutoff, so jobs reach the workers, except 1 in 8 that runs inline.
+    const auto runCosts = [](auto& pool, u32 job, u32 count, u32 grain, const auto& fn) {
+        const double targetChunkNs = 1000.0;
+        const double cutoffNs = job % 8 == 0 ? 1e12 : 0.0;
+        pool.parallelFor(count, fn, targetChunkNs / double(grain), cutoffNs, targetChunkNs);
+    };
+
+    if(mode == "v1") {
+        return stress<PoolV1>(mode, jobs, rounds, runRanges);
+    } else if(mode == "v2") {
+        return stress<PoolV2>(mode, jobs, rounds, runChunks);
+    } else if(mode == "v3") {
+        return stress<PoolV3>(mode, jobs, rounds, runChunks);
+    } else if(mode == "v5") {
+        return stress<PoolV5>(mode, jobs, rounds, runCosts);
+    } else if(mode == "v6") {
+        return stress<PoolV6>(mode, jobs, rounds, runCosts);
+    } else if(mode == "v7") {
+        return stress<PoolV7>(mode, jobs, rounds, runCosts);
+    } else if(mode == "v8") {
+        return stress<PoolV8>(mode, jobs, rounds, runCosts);
+    }
+    std::fprintf(stderr, "Expected v1, v2, v3, v5, v6, v7 or v8, got %s\n", mode.c_str());
+    return 1;
 }

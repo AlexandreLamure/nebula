@@ -1,6 +1,6 @@
 // Act 3 (Card 10): PoolV8 — Cache-line alignment (alignas(64)).
 // Builds on PoolV7: places hot shared atomics (_epoch, _next, _remaining) on separate 64-byte
-// cache lines to eliminate false sharing under high contention.
+// cache lines, away from the read-only job, to eliminate false sharing under high contention.
 
 #ifndef POOL_V8_H
 #define POOL_V8_H
@@ -33,7 +33,7 @@ class PoolV8 : NonMovable {
         }
 
         ~PoolV8() {
-            _stop.store(true, std::memory_order_release);
+            _stop.store(true, std::memory_order_relaxed); // Published by _epoch.
             _epoch.fetch_add(1, std::memory_order_release);
             _epoch.notify_all();
             for(std::thread& worker : _workers) {
@@ -67,25 +67,18 @@ class PoolV8 : NonMovable {
 
     private:
         using ChunkFn = void(*)(const void*, u32, u32);
-        static constexpr u32 slotMask = 63;
-
-        struct Job {
-            u64 first = 0;
-            u32 count = 0;
-            u32 chunkSize = 1;
-            const void* ctx = nullptr;
-            ChunkFn chunkFn = nullptr;
-        };
 
         void dispatch(u32 count, const void* ctx, ChunkFn chunkFn, u32 chunkSize) {
             chunkSize = std::max(1u, chunkSize);
             const u32 wake = std::min(u32(_workers.size()), (count - 1) / chunkSize);
-            const Job job{ _next.load(std::memory_order_relaxed), count, chunkSize, ctx, chunkFn };
+            // The previous job is done, so no thread reads these fields anymore.
+            _first = _next.load(std::memory_order_relaxed);
+            _ctx = ctx;
+            _chunkFn = chunkFn;
+            _chunkSize.store(chunkSize, std::memory_order_relaxed);
             _remaining.store(count, std::memory_order_relaxed);
-
-            const u32 epoch = _epoch.load(std::memory_order_relaxed) + 1;
-            _slots[epoch & slotMask] = job;
-            _epoch.store(epoch, std::memory_order_release);
+            _end.store(_first + count, std::memory_order_release); // Publish: chunks can be claimed from here.
+            _epoch.fetch_add(1, std::memory_order_release);
 
             if(wake == _workers.size() && wake != 0) {
                 _epoch.notify_all();
@@ -95,7 +88,7 @@ class PoolV8 : NonMovable {
                 }
             }
 
-            runChunks(job);
+            runChunks();
             u32 left = _remaining.load(std::memory_order_acquire);
             while(left != 0) {
                 _remaining.wait(left, std::memory_order_relaxed);
@@ -103,15 +96,21 @@ class PoolV8 : NonMovable {
             }
         }
 
-        void runChunks(const Job& job) {
+        void runChunks() {
+            // Jobs occupy consecutive ranges of one cursor, and a job starts only once the previous one
+            // is done. So if the claim succeeds, end is the current job's, even for a late worker.
+            const u64 end = _end.load(std::memory_order_acquire);
+            const u32 chunkSize = _chunkSize.load(std::memory_order_relaxed);
             u64 next = _next.load(std::memory_order_relaxed);
-            while(next - job.first < job.count) {
-                const u32 begin = u32(next - job.first);
-                const u32 size = std::min(job.chunkSize, job.count - begin);
+            while(next < end) {
+                const u32 size = u32(std::min<u64>(chunkSize, end - next));
                 if(!_next.compare_exchange_weak(next, next + size, std::memory_order_relaxed)) {
                     continue;
                 }
-                job.chunkFn(job.ctx, begin, begin + size);
+
+                // The job cannot end before our chunk does: its fields are safe to read.
+                const u32 begin = u32(next - _first);
+                _chunkFn(_ctx, begin, begin + size);
                 if(_remaining.fetch_sub(size, std::memory_order_acq_rel) == size) {
                     _remaining.notify_one();
                     return;
@@ -124,22 +123,28 @@ class PoolV8 : NonMovable {
             u32 seen = 0;
             for(;;) {
                 _epoch.wait(seen, std::memory_order_acquire);
-                if(_stop.load(std::memory_order_acquire)) {
+                // Load the epoch before _stop: seeing the last epoch guarantees seeing _stop.
+                seen = _epoch.load(std::memory_order_acquire);
+                if(_stop.load(std::memory_order_relaxed)) {
                     return;
                 }
-                seen = _epoch.load(std::memory_order_acquire);
-                const Job job = _slots[seen & slotMask];
-                if(job.chunkFn) {
-                    runChunks(job);
-                }
+                runChunks();
             }
         }
 
-        std::atomic<bool> _stop{false};
         alignas(64) std::atomic<u32> _epoch{0};
         alignas(64) std::atomic<u64> _next{0};
         alignas(64) std::atomic<u32> _remaining{0};
-        Job _slots[slotMask + 1];
+
+        // Current job. The caller writes it between jobs. _end and _chunkSize are atomic
+        // because a late worker can read them at that time.
+        alignas(64) std::atomic<u64> _end{0};
+        std::atomic<u32> _chunkSize{1};
+        std::atomic<bool> _stop{false};
+        u64 _first = 0;
+        const void* _ctx = nullptr;
+        ChunkFn _chunkFn = nullptr;
+
         std::vector<std::thread> _workers;
 };
 

@@ -45,7 +45,7 @@ using namespace nebula;
 namespace {
 
 struct Options {
-    std::string workload = "lights"; // "lights", "cull", "particles", "synthetic"
+    std::string workload = "lights"; // "lights", "synthetic"
     std::vector<u32> counts = { 3456 };
     std::vector<std::string> modes = { "sequential", "v1", "v2", "v3" };
     u32 grain = NEBULA_OPT_CHUNK_SIZE; // Chunk size for v2, v3, openmp
